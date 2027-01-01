@@ -10,7 +10,7 @@ import { World } from '../sim/world';
 function purchases(id: AdmiralId, seen: Composition, units = 24): Record<ShipClass, number> {
   const rng = new Rng(5);
   const own: Composition = { collector: 4 };
-  const spent: Record<ShipClass, number> = { mothership: 0, dreadnought: 0, destroyer: 0, flak: 0, interceptor: 0, bomber: 0, collector: 0 };
+  const spent: Record<ShipClass, number> = { mothership: 0, titan: 0, dreadnought: 0, destroyer: 0, flak: 0, interceptor: 0, bomber: 0, collector: 0 };
   let total = 0;
   for (let i = 0; i < units; i++) {
     const c = chooseBuild(ADMIRALS[id], own, seen, 1e6, rng)!;
@@ -36,14 +36,64 @@ describe('doctrine', () => {
     expect(purchases('solis', { dreadnought: 4 }).bomber).toBeGreaterThan(base.bomber * 1.5);
   });
 
-  it('only Solis adapts, and not to a single contact', () => {
-    expect(desiredFleet(ADMIRALS.vane, { dreadnought: 9 })).toEqual(ADMIRALS.vane.doctrine);
-    expect(desiredFleet(ADMIRALS.solis, { interceptor: 2 })).toEqual(ADMIRALS.solis.doctrine);
+  it('everyone counters what they scouted, Solis the most, and nobody a single contact', () => {
+    const shift = (id: AdmiralId): number => desiredFleet(ADMIRALS[id], { dreadnought: 9 }).bomber! - ADMIRALS[id].doctrine.bomber!;
+    expect(shift('vane')).toBeGreaterThan(0);
+    expect(shift('kestrel')).toBeGreaterThan(0);
+    expect(shift('solis')).toBeGreaterThan(Math.max(shift('vane'), shift('kestrel')) * 2);
+    for (const p of Object.values(ADMIRALS)) expect(desiredFleet(p, { interceptor: 2 })).toEqual(p.doctrine);
   });
 
   it('rebuilds miners first and saves when it cannot pay', () => {
     expect(chooseBuild(ADMIRALS.kestrel, { dreadnought: 3 }, {}, 300, new Rng(1))).toBe('collector');
     expect(chooseBuild(ADMIRALS.kestrel, { collector: 4 }, {}, 100, new Rng(1))).toBeNull();
+  });
+});
+
+describe('countering only what the sensors saw', () => {
+  /** An admiral with a Mothership, and four enemy dreadnoughts `range` away from it. */
+  const scouted = (range: number): Composition => {
+    const w = new World(1);
+    w.spawn('mothership', 1, v3());
+    for (let i = 0; i < 4; i++) w.spawn('dreadnought', 0, v3(range, 0, i * 120));
+    const a = new Admiral(ADMIRALS.solis, 1, v3(-3000, 0, 0), 3);
+    a.observe(w);
+    w.time = 6;
+    return a.seenComposition(w);
+  };
+
+  it('builds bombers against scouted dreadnoughts, and keeps the doctrine when they were never seen', () => {
+    expect(desiredFleet(ADMIRALS.solis, scouted(700)).bomber!).toBeGreaterThan(ADMIRALS.solis.doctrine.bomber! + 3);
+    expect(desiredFleet(ADMIRALS.solis, scouted(2500))).toEqual(ADMIRALS.solis.doctrine);
+  });
+
+  it('cannot see a ship in hyperspace, and learns of it once it is out', () => {
+    const w = new World(1);
+    w.spawn('mothership', 1, v3());
+    const s = w.arrive('dreadnought', 0, v3(600, 0, 0), v3(-1, 0, 0));
+    const a = new Admiral(ADMIRALS.solis, 1, v3(-3000, 0, 0), 3);
+    a.observe(w);
+    expect(a.intel.size).toBe(0);
+    while (s.phased) w.step();
+    a.observe(w);
+    expect(a.intel.has(s.id)).toBe(true);
+  });
+
+  it('gives up the chase when the target jumps away, and searches where it was last seen', () => {
+    const w = new World(1);
+    w.spawn('mothership', 1, v3());
+    const hunter = w.spawn('destroyer', 1, v3(300, 0, 0));
+    const prey = w.spawn('dreadnought', 0, v3(700, 0, 0));
+    const a = new Admiral(ADMIRALS.solis, 1, v3(-3000, 0, 0), 3);
+    a.observe(w);
+    w.orderAttack([hunter.id], prey.id);
+    prey.pos.x = 3900;
+    for (let i = 0; i < 300; i++) {
+      w.time += 1 / 30;
+      a.update(w);
+    }
+    expect(hunter.order).not.toMatchObject({ type: 'attack', target: prey.id });
+    expect(a.intel.get(prey.id)!.pos.x).toBe(700);
   });
 });
 
