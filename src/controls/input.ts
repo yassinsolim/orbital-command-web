@@ -22,15 +22,17 @@ const KEYS: Record<string, KeyAction> = {
   KeyG: 'guard', KeyF: 'focus', Tab: 'sensor', Space: 'pause', KeyC: 'cinema', KeyM: 'mute', KeyH: 'help', Escape: 'escape',
   KeyZ: 'formation', KeyX: 'stance', KeyQ: 'army',
 };
-/** Keys that pan while held and give an order when tapped. */
+/** Keys that pan while held and give an order when released without having panned. */
 const TAPS: Record<string, KeyAction> = { KeyA: 'attackMove', KeyS: 'stop' };
+/** A hold lasts longer than this and spans this many frames: on slow frames the release of a tap arrives late. */
 const TAP_MS = 190;
+const TAP_FRAMES = 4;
 const DRAG_PX = 5;
 const EDGE_PX = 6;
 
 /** Turns mouse and keyboard events into game actions. Knows nothing about the battle. */
 export class Input {
-  private readonly held = new Map<string, number>();
+  private readonly held = new Map<string, { since: number; frames: number; panned: boolean }>();
   private left: { x: number; y: number; add: boolean } | null = null;
   private right: { x: number; y: number; moved: boolean; lift: boolean } | null = null;
   private lastClick = { t: -999, x: 0, y: 0 };
@@ -66,7 +68,11 @@ export class Input {
   /** Pan direction from held keys and the screen edge, each -1..1. */
   pan(now: number): { x: number; y: number } {
     if (!this.enabled) return { x: 0, y: 0 };
-    const on = (...codes: string[]): number => (codes.some((c) => this.held.has(c) && (!(c in TAPS) || now - this.held.get(c)! > TAP_MS)) ? 1 : 0);
+    for (const [code, h] of this.held) {
+      h.frames++;
+      if (!(code in TAPS) || (h.frames >= TAP_FRAMES && now - h.since > TAP_MS)) h.panned = true;
+    }
+    const on = (...codes: string[]): number => (codes.some((c) => this.held.get(c)?.panned) ? 1 : 0);
     let x = on('KeyD', 'ArrowRight') - on('KeyA', 'ArrowLeft');
     let y = on('KeyW', 'ArrowUp') - on('KeyS', 'ArrowDown');
     if (this.overView && !this.left && !this.right) {
@@ -135,15 +141,15 @@ export class Input {
     if (e.ctrlKey) return;
     if (e.code === 'Tab' || e.code === 'Space' || e.code.startsWith('Arrow')) e.preventDefault();
     if (e.repeat) return;
-    this.held.set(e.code, e.timeStamp);
+    this.held.set(e.code, { since: e.timeStamp, frames: 0, panned: false });
     const action = KEYS[e.code];
     if (action) this.on.key(action);
   }
 
   private keyUp(e: KeyboardEvent): void {
-    const since = this.held.get(e.code);
+    const h = this.held.get(e.code);
     this.held.delete(e.code);
     const tap = TAPS[e.code];
-    if (this.enabled && tap && since !== undefined && e.timeStamp - since <= TAP_MS) this.on.key(tap);
+    if (this.enabled && tap && h && !h.panned) this.on.key(tap);
   }
 }
