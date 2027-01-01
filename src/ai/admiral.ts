@@ -23,6 +23,8 @@ export interface Personality {
   nerve: number;
   /** Seconds after which the admiral attacks whatever the odds. */
   patience: number;
+  /** How far the shipyard follows what the scouts report, 0..1. */
+  adapt: number;
   formation: Formation;
 }
 
@@ -30,23 +32,23 @@ export const ADMIRALS: Record<AdmiralId, Personality> = {
   vane: {
     id: 'vane', name: 'Admiral Vane', title: 'Wolfpack Blitz',
     blurb: 'Fast strike wings that flank wide, burn your harvesters and vanish.',
-    cadence: 2.4, reaction: 0.8, collectors: 3,
+    cadence: 1.9, reaction: 0.8, collectors: 3,
     doctrine: { interceptor: 5, bomber: 4, destroyer: 1.2, flak: 0.5, dreadnought: 0.3 },
-    nerve: 0.7, patience: 200, formation: 'claw',
+    nerve: 0.7, patience: 200, adapt: 0.25, formation: 'claw',
   },
   kestrel: {
     id: 'kestrel', name: 'Admiral Kestrel', title: 'Iron Fortress',
     blurb: 'A wall of flak and dreadnoughts that gives up nothing and never hurries.',
-    cadence: 4.6, reaction: 1.6, collectors: 4,
-    doctrine: { dreadnought: 5, flak: 4, destroyer: 2, interceptor: 0.6, bomber: 0.2 },
-    nerve: 1.7, patience: 480, formation: 'wall',
+    cadence: 3.1, reaction: 1.6, collectors: 4,
+    doctrine: { dreadnought: 5, flak: 4, destroyer: 2, titan: 2, interceptor: 0.6, bomber: 0.2 },
+    nerve: 1.7, patience: 480, adapt: 0.3, formation: 'wall',
   },
   solis: {
     id: 'solis', name: 'Admiral Solis', title: 'Adaptive Strategist',
     blurb: 'Scouts first, then builds the exact answer to the fleet you chose.',
-    cadence: 3.3, reaction: 1.1, collectors: 4,
-    doctrine: { interceptor: 2, bomber: 2, flak: 2, destroyer: 2.4, dreadnought: 2 },
-    nerve: 1.15, patience: 330, formation: 'delta',
+    cadence: 2.5, reaction: 1.1, collectors: 4,
+    doctrine: { interceptor: 2, bomber: 2, flak: 2, destroyer: 2.4, dreadnought: 2, titan: 0.8 },
+    nerve: 1.15, patience: 330, adapt: 1, formation: 'delta',
   },
 };
 
@@ -57,10 +59,21 @@ export interface Sighting {
   seenAt: number;
   /** The admiral cannot use the contact before this time. */
   knownAt: number;
+  /** Someone looked where it was last seen and it was gone. It still counts as part of the enemy fleet. */
+  lost: boolean;
 }
 
 const MEMORY = 80;
-const COMBAT: readonly ShipClass[] = ['interceptor', 'bomber', 'flak', 'destroyer', 'dreadnought'];
+/** Seconds after the last sensor return in which a contact can still be tracked and attacked. */
+const TRACK = 1.5;
+/** Seconds without a warship on sensors after which an admiral who holds the line sends someone to look. */
+const BLIND = 45;
+/** Shortest and longest pause between decisions, apart from lapses. */
+const CADENCE = [1.5, 3.5] as const;
+const COMBAT: readonly ShipClass[] = ['interceptor', 'bomber', 'flak', 'destroyer', 'dreadnought', 'titan'];
+const CAPITALS: readonly ShipClass[] = ['titan', 'dreadnought', 'mothership', 'destroyer'];
+/** Fleet supply below which nobody saves up for a Titan. */
+const TITAN_FLEET = 30;
 /** Supply to expect of an enemy that has not been scouted: a starting fleet. */
 const UNSEEN_STRENGTH = 20;
 
@@ -68,7 +81,7 @@ const UNSEEN_STRENGTH = 20;
 function supplyOf(c: Composition): { total: number; strike: number; heavy: number; medium: number } {
   const of = (cls: ShipClass): number => ((c[cls] ?? 0) * SPECS[cls].supply) / SPECS[cls].wing;
   const strike = of('interceptor') + of('bomber');
-  const heavy = of('dreadnought');
+  const heavy = of('dreadnought') + of('titan');
   const medium = of('flak') + of('destroyer');
   return { total: strike + heavy + medium, strike, heavy, medium };
 }
@@ -76,13 +89,12 @@ function supplyOf(c: Composition): { total: number; strike: number; heavy: numbe
 /** What the admiral wants the fleet to look like, given only the enemy ships it has scouted. */
 export function desiredFleet(p: Personality, seen: Composition): Composition {
   const want: Composition = { ...p.doctrine };
-  if (p.id !== 'solis') return want;
   const s = supplyOf(seen);
   // One or two contacts are not a pattern.
   if (s.total < 5) return want;
-  const strike = s.strike / s.total;
-  const heavy = s.heavy / s.total;
-  const medium = s.medium / s.total;
+  const strike = (p.adapt * s.strike) / s.total;
+  const heavy = (p.adapt * s.heavy) / s.total;
+  const medium = (p.adapt * s.medium) / s.total;
   want.flak! += 11 * strike;
   want.interceptor! += 2.5 * strike;
   want.bomber! = want.bomber! * (1 - strike) + 11 * heavy + 2 * medium;
@@ -105,6 +117,7 @@ export function chooseBuild(p: Personality, own: Composition, seen: Composition,
   let best: ShipClass = 'interceptor';
   let bestNeed = -1;
   for (const c of COMBAT) {
+    if (c === 'titan' && army < TITAN_FLEET) continue;
     const have = ((own[c] ?? 0) * SPECS[c].supply) / SPECS[c].wing;
     // Weight by how far one more unit still leaves this class under its share.
     const need = ((want[c] ?? 0) / (have + SPECS[c].supply * 0.5)) * rng.range(0.88, 1.12) * Math.sqrt(SPECS[c].supply);
@@ -154,24 +167,26 @@ export class Admiral {
     if (world.time >= this.nextThink) {
       // People pause, get distracted and come back: an irregular rhythm instead of a fixed clock.
       const lapse = this.rng.next() < 0.07 ? this.rng.range(2, 4) : 0;
-      this.nextThink = world.time + Math.max(0.6, this.rng.logNormal(this.p.cadence, 0.35)) + lapse;
+      const beat = this.rng.logNormal(this.p.cadence, 0.35);
+      this.nextThink = world.time + Math.min(CADENCE[1], Math.max(CADENCE[0], beat)) + lapse;
       this.think(world);
     }
   }
 
   /** Updates memory from what the fleet's sensors reach now. Never reads a ship that is out of sensor range. */
   observe(world: World): void {
-    const own = world.ships.filter((s) => s.team === this.team);
+    const own = world.ships.filter((s) => s.team === this.team && !s.phased);
+    const covered = (p: V3, share = 1): boolean => own.some((s) => distSq(s.pos, p) < (s.spec.sensor * share) ** 2);
     for (const e of world.ships) {
-      if (e.team === this.team) continue;
-      if (!own.some((s) => distSq(s.pos, e.pos) < s.spec.sensor * s.spec.sensor)) continue;
+      if (e.team === this.team || e.phased || !covered(e.pos)) continue;
       const known = this.intel.get(e.id);
       if (known) {
         copy(known.pos, e.pos);
         known.seenAt = world.time;
+        known.lost = false;
       } else {
         this.intel.set(e.id, {
-          cls: e.cls, pos: clone(e.pos), seenAt: world.time,
+          cls: e.cls, pos: clone(e.pos), seenAt: world.time, lost: false,
           knownAt: world.time + Math.max(0.25, this.rng.logNormal(this.p.reaction, 0.4)),
         });
       }
@@ -181,6 +196,7 @@ export class Admiral {
       // A contact that dropped off a moment ago and no longer exists was seen to die.
       const died = age < 2 && !world.byId.has(id);
       if (died || (age > MEMORY && s.cls !== 'mothership')) this.intel.delete(id);
+      else if (age > TRACK && covered(s.pos, 0.7)) s.lost = true;
     }
   }
 
@@ -198,6 +214,7 @@ export class Admiral {
   private think(world: World): void {
     const mine = world.ships.filter((s) => s.team === this.team);
     const home = mine.find((s) => s.cls === 'mothership');
+    this.dropTracks(world, mine);
     if (home) this.build(world, mine);
     const strike = mine.filter((s) => isStrike(s.cls) && s.launchT <= 0);
     const line = mine.filter((s) => !isStrike(s.cls) && s.spec.weapons.length > 0 && s !== home && s.launchT <= 0);
@@ -208,7 +225,11 @@ export class Admiral {
         this.mainFleet(world, home, line);
         break;
       case 'kestrel':
-        if (home) this.escort(world, home, strike);
+        if (home) {
+          if (this.blind(world)) this.scout(world, strike);
+          else this.scoutWing = 0;
+          this.escort(world, home, strike.filter((s) => s.wing !== this.scoutWing));
+        }
         this.mainFleet(world, home, home ? line : [...line, ...strike]);
         break;
       case 'solis':
@@ -230,6 +251,8 @@ export class Admiral {
       this.say(world, 'So many fighters. Flak screens, forward.');
     } else if (this.p.id === 'solis' && pick === 'bomber' && supplyOf(this.seenComposition(world)).heavy > 9) {
       this.say(world, 'Big ships turn slowly. Load the torpedoes.');
+    } else if (pick === 'titan') {
+      this.say(world, 'Two hulls, one keel. Start the Titan.');
     } else if (pick === 'dreadnought') {
       this.say(world, this.p.id === 'kestrel' ? 'Lay down another keel. The wall grows.' : 'Dreadnought on the slip. Cover it.');
     }
@@ -295,12 +318,12 @@ export class Admiral {
     this.raidSize = Math.max(this.raidSize, strike.length);
     const prey = this.softTarget(world);
     const idle = strike.filter((s) => s.order.type !== 'attack' && s.target === 0);
-    if (prey && world.byId.has(prey[0])) {
+    if (prey) {
       const bombers = idle.filter((s) => s.cls === 'bomber');
       const late = world.time > this.p.patience;
-      const big = this.pickKnown(world, late ? ['mothership'] : ['mothership', 'dreadnought', 'destroyer'], centre);
-      world.orderAttack(ids(idle.filter((s) => s.cls !== 'bomber')), prey[0]);
-      world.orderAttack(ids(bombers), big && world.byId.has(big[0]) ? big[0] : prey[0]);
+      const big = this.pickKnown(world, late ? ['mothership'] : CAPITALS, centre);
+      this.engage(world, idle.filter((s) => s.cls !== 'bomber'), prey);
+      this.engage(world, bombers, big ?? prey);
     } else if (idle.length > 0) world.orderMove(ids(idle), this.search(), 'claw', true);
   }
 
@@ -316,7 +339,37 @@ export class Admiral {
     if (free.length > 0) world.orderGuard(ids(free), home.id, 'sphere');
   }
 
-  /** Solis: one interceptor wing walks the map and reports back. */
+  /** True when no enemy warship has been on sensors for a while. */
+  private blind(world: World): boolean {
+    for (const s of this.intel.values()) if (s.cls !== 'collector' && s.cls !== 'mothership' && world.time - s.seenAt < BLIND) return false;
+    return true;
+  }
+
+  private tracked(world: World, id: number): boolean {
+    const s = this.intel.get(id);
+    return s !== undefined && world.time - s.seenAt <= TRACK && world.byId.has(id);
+  }
+
+  /** Attacks a contact the sensors hold now; any other contact is looked for where it was last seen. */
+  private engage(world: World, ships: readonly Ship[], [id, s]: [number, Sighting]): void {
+    if (ships.length === 0) return;
+    if (this.tracked(world, id)) world.orderAttack(ids(ships), id);
+    else world.orderMove(ids(ships), s.pos, this.p.formation, true);
+  }
+
+  /** An attack order follows its target anywhere, so ships whose target left the sensors go to its last known place. */
+  private dropTracks(world: World, mine: readonly Ship[]): void {
+    const cold = new Map<number, Ship[]>();
+    for (const s of mine) {
+      if (s.order.type !== 'attack' || this.tracked(world, s.order.target)) continue;
+      const group = cold.get(s.order.target);
+      if (group) group.push(s);
+      else cold.set(s.order.target, [s]);
+    }
+    for (const [id, ships] of cold) world.orderMove(ids(ships), this.intel.get(id)?.pos ?? mean(ships), this.p.formation, true);
+  }
+
+  /** One interceptor wing walks the map and reports back. Solis always has one out; Kestrel sends one when blind. */
   private scout(world: World, strike: Ship[]): void {
     let wing = strike.filter((s) => s.wing === this.scoutWing && s.cls === 'interceptor');
     if (wing.length === 0) {
@@ -376,9 +429,9 @@ export class Admiral {
     }
     const centre = mean(fleet);
     // Bombers hunt capitals; everyone else presses toward the best known contact.
-    const big = this.pickKnown(world, ['dreadnought', 'mothership', 'destroyer'], centre);
-    const bombers = fleet.filter((s) => s.cls === 'bomber' && s.order.type !== 'attack');
-    if (big && world.byId.has(big[0]) && bombers.length > 0) world.orderAttack(ids(bombers), big[0]);
+    const big = this.pickKnown(world, CAPITALS, centre);
+    const bombers = fleet.filter((s) => s.cls === 'bomber' && s.order.type !== 'attack' && s.target === 0);
+    if (big) this.engage(world, bombers, big);
     const rest = free.filter((s) => s.cls !== 'bomber');
     if (rest.length === 0) return;
     const goal = this.pickKnown(world, ['mothership'], centre) ?? big;
@@ -396,7 +449,7 @@ export class Admiral {
     let best: [number, Sighting] | undefined;
     let d = Infinity;
     for (const c of this.known(world)) {
-      if (!classes.includes(c[1].cls)) continue;
+      if (c[1].lost || !classes.includes(c[1].cls)) continue;
       const q = distSq(c[1].pos, near);
       if (q < d) {
         d = q;

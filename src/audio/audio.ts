@@ -95,7 +95,7 @@ export class AudioEngine {
         break;
       case 'death':
         if (e.cls === 'interceptor' || e.cls === 'bomber' || e.cls === 'collector') this.at('boom', e.pos, 700, (o, g) => this.thump(o, g, 0.5, 420, 'lowpass', 0.55));
-        else this.at('boom', e.pos, 2600, (o, g) => this.boom(o, g, e.cls === 'mothership' ? 2.4 : e.cls === 'dreadnought' ? 1.7 : 1));
+        else this.at('boom', e.pos, 2600, (o, g) => this.boom(o, g, e.cls === 'mothership' ? 2.4 : e.cls === 'dreadnought' || e.cls === 'titan' ? 1.7 : 1));
         break;
       case 'built':
         if (e.team === 0) this.chime([392, 523, 659], 0.09, 0.07);
@@ -106,8 +106,22 @@ export class AudioEngine {
       case 'underAttack':
         if (e.team === 0) this.chime([466, 349, 466, 349], 0.13, 0.09, 'square');
         break;
+      case 'hyperspace':
+        if (e.stage === 'open') this.at('jumpOpen', e.pos, 2400, (o, g) => {
+          this.whoosh(o, g, 1.7, 180, 2600, 0.5);
+          this.zap(o, g, 1.6, 48, 210, 'sawtooth', 0.16);
+        });
+        else this.at('jumpExit', e.pos, 2600, (o, g) => {
+          this.boom(o, g * 0.7, 0.9);
+          this.whoosh(o, g, 1.4, 3200, 220, 0.4);
+        });
+        break;
       case 'wave':
-        this.chime([196, 196, 262], 0.22, 0.12, 'sawtooth');
+        if (e.boss || e.raid) this.chime([147, 139, 147, 139, 98], 0.26, 0.15, 'sawtooth');
+        else this.chime([196, 196, 262], 0.22, 0.12, 'sawtooth');
+        break;
+      case 'bounty':
+        this.chime([523, 659, 784, 1046], 0.1, 0.08, 'triangle');
         break;
       case 'end':
         this.chime(e.winner === 0 ? [262, 330, 392, 523, 659] : [330, 311, 262, 196], 0.24, 0.13, 'triangle');

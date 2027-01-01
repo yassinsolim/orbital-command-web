@@ -194,9 +194,9 @@ export class CameraRig {
     let best: Ship | undefined;
     let score = -1;
     for (const s of world.ships) {
-      if (s.cls === 'collector' || s.id === this.subject) continue;
+      if (s.cls === 'collector' || s.phased || s.id === this.subject) continue;
       const beam = world.beams.get(s.id);
-      const k = Math.random() * 2 + (s.target ? 1.5 : 0) + (beam ? 2.5 : 0) + (s.cls === 'dreadnought' ? 0.8 : s.cls === 'mothership' ? 0.3 : isStrike(s.cls) ? -0.6 : 0.5);
+      const k = Math.random() * 2 + (s.target ? 1.5 : 0) + (beam ? 2.5 : 0) + (s.jump ? 3 : 0) + (s.cls === 'dreadnought' || s.cls === 'titan' ? 0.8 : s.cls === 'mothership' ? 0.3 : isStrike(s.cls) ? -0.6 : 0.5);
       if (k > score) {
         score = k;
         best = s;

@@ -16,11 +16,20 @@ export interface ScenarioInfo {
 export const SCENARIOS: readonly ScenarioInfo[] = [
   { id: 'skirmish', name: 'Nebula Skirmish', tag: 'Balanced', blurb: 'Equal fleets and an asteroid economy. Mine, build, scout, and break the enemy Mothership.' },
   { id: 'clash', name: 'Dreadnought Clash', tag: '100+ ships', blurb: 'Two full capital fleets already in range. No build-up, no mercy.' },
-  { id: 'laststand', name: 'Last Stand', tag: 'Wave defence', blurb: 'Eight escalating assault waves against one Mothership. Hold until the last wave breaks.' },
+  { id: 'laststand', name: 'Last Stand', tag: 'Wave defence', blurb: 'Nine escalating waves against one Mothership. Every third one tears straight out of hyperspace.' },
 ];
 
-export const WAVES = 8;
+export const WAVES = 9;
+/** Every third wave is led by capital ships that come out of hyperspace close to the Mothership. */
+export const BOSS_EVERY = 3;
+/** From this wave on, the other waves also send a hyperspace raid against the flank. */
+export const RAID_FROM = 5;
 const WAVE_GAP = 32;
+const PORTAL_RANGE = 950;
+const BOSSES: readonly (readonly ShipClass[])[] = [['dreadnought'], ['dreadnought', 'dreadnought'], ['titan', 'dreadnought']];
+
+/** Ore for breaking wave `n`. */
+export const bounty = (n: number): number => 300 + n * 100;
 
 export interface BattleOptions {
   scenario: ScenarioId;
@@ -36,6 +45,8 @@ export class Battle {
   readonly world: World;
   readonly admirals: Admiral[] = [];
   wave = 0;
+  /** Waves whose bounty has been paid. */
+  private paid = 0;
   private nextWave = 14;
   private readonly rng: Rng;
 
@@ -134,10 +145,18 @@ export class Battle {
     const w = this.world;
     if (w.winner !== null) return;
     const alive = w.count(1);
-    if (this.wave >= WAVES) {
-      if (alive === 0) w.finish(0);
+    if (alive === 0 && this.wave >= WAVES) {
+      w.finish(0);
       return;
     }
+    if (alive === 0 && this.paid < this.wave) {
+      // Waves that overlapped are paid for together.
+      let amount = 0;
+      while (this.paid < this.wave) amount += bounty(++this.paid);
+      w.teams[0].credits += amount;
+      w.events.push({ type: 'bounty', n: this.wave, amount });
+    }
+    if (this.wave >= WAVES) return;
     // A cleared board brings the next wave early, after a short breath.
     if (alive === 0 && this.wave > 0) this.nextWave = Math.min(this.nextWave, w.time + 9);
     if (w.time >= this.nextWave) this.launchWave();
@@ -146,21 +165,41 @@ export class Battle {
   private launchWave(): void {
     this.wave++;
     this.nextWave = this.world.time + WAVE_GAP + this.wave * 5;
+    const boss = this.wave % BOSS_EVERY === 0;
+    const raid = !boss && this.wave >= RAID_FROM;
+    const a = this.rng.next() * Math.PI * 2;
+    const point = (angle: number, r: number): V3 => v3(Math.cos(angle) * r, this.rng.spread(boss ? 60 : 160), Math.sin(angle) * r);
+    const inward = (at: V3): V3 => v3(-at.x, 0, -at.z);
+    let budget = 800 + this.wave * 620;
+    if (boss) {
+      // The bosses come on top of a smaller escort.
+      budget *= 0.45;
+      const bosses = BOSSES[this.wave / BOSS_EVERY - 1];
+      bosses.forEach((cls, i) => {
+        const at = point(a + (i - (bosses.length - 1) / 2) * 0.24, PORTAL_RANGE);
+        this.world.arrive(cls, 1, at, inward(at), i * 0.8);
+      });
+    }
+    if (raid) {
+      // Lands well off the axis of the main wave, once that has drawn the defenders out.
+      const side = a + (this.rng.next() < 0.5 ? 1 : -1) * this.rng.range(1.7, 2.5);
+      for (let i = 0; i < 2; i++) {
+        budget -= SPECS.destroyer.cost;
+        const at = point(side + (i - 0.5) * 0.14, PORTAL_RANGE);
+        this.world.arrive('destroyer', 1, at, inward(at), 9 + i * 0.7);
+      }
+    }
     const admiral = this.admirals[0];
     const seen = admiral.seenComposition(this.world);
     const own: Partial<Record<ShipClass, number>> = { collector: 99 };
-    let budget = 800 + this.wave * 620;
-    const a = this.rng.next() * Math.PI * 2;
     for (let i = 0; i < 24 && budget > SPECS.interceptor.cost; i++) {
       // The admiral may want something the rest of the budget cannot pay for: spend it on the best escort instead.
       const cls = chooseBuild(admiral.p, own, seen, budget, this.rng) ?? (budget >= SPECS.flak.cost ? 'flak' : 'interceptor');
       budget -= SPECS[cls].cost;
       own[cls] = (own[cls] ?? 0) + SPECS[cls].wing;
-      const b = a + this.rng.spread(0.35);
-      const r = this.rng.range(1500, 1750);
-      const at = v3(Math.cos(b) * r, this.rng.spread(160), Math.sin(b) * r);
-      this.world.spawnUnit(cls, 1, at, v3(-at.x, 0, -at.z));
+      const at = point(a + this.rng.spread(0.35), this.rng.range(1500, 1750));
+      this.world.spawnUnit(cls, 1, at, inward(at));
     }
-    this.world.events.push({ type: 'wave', n: this.wave, of: WAVES });
+    this.world.events.push({ type: 'wave', n: this.wave, of: WAVES, boss, raid });
   }
 }

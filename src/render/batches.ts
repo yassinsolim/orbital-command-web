@@ -271,3 +271,56 @@ export class ShockBatch extends Batch {
     this.data.set([x, y, z, radius, nx, ny, nz, age, r, g, b, alpha], this.n++ * 12);
   }
 }
+
+/** Hyperspace windows: vertical tears in space that widen from a slit, with streaming light inside. */
+export class PortalBatch extends Batch {
+  constructor(capacity: number) {
+    super(capacity, 12, [['iPos', 4], ['iShape', 4], ['iColor', 4]], new THREE.PlaneGeometry(2, 2), new THREE.ShaderMaterial({
+      ...additive,
+      side: THREE.DoubleSide,
+      defines: { OCTAVES: 3 },
+      uniforms: { uTime: { value: 0 } },
+      vertexShader: /* glsl */ `
+        attribute vec4 iPos; attribute vec4 iShape; attribute vec4 iColor;
+        varying vec2 vP; varying vec4 vColor; varying float vOpen;
+        void main() {
+          // The quad is larger than the window, for the glow around it.
+          vP = position.xy * 1.7; vColor = iColor; vOpen = iShape.w;
+          vec3 right = vec3(iShape.y, 0.0, -iShape.x);
+          gl_Position = projectionMatrix * viewMatrix * vec4(iPos.xyz + right * vP.x * iPos.w + vec3(0.0, vP.y * iShape.z, 0.0), 1.0);
+        }`,
+      fragmentShader: /* glsl */ `
+        varying vec2 vP; varying vec4 vColor; varying float vOpen;
+        uniform float uTime;
+        ${NOISE_GLSL}
+        void main() {
+          // First a tall slit, then a full window.
+          vec2 size = vec2(max(0.03, vOpen * vOpen), max(0.05, min(1.0, vOpen * 2.2)));
+          vec2 q = vP / size + 1e-4;
+          vec2 dir = normalize(q);
+          float ragged = (fbm(vec3(dir * 2.2, uTime * 1.6 + vColor.a)) - 0.45) * 0.22;
+          float r = pow(pow(abs(q.x), 2.6) + pow(abs(q.y), 2.6), 1.0 / 2.6) + ragged;
+          // Distance from the rim in window units, so that the rim keeps its width while the window is narrow.
+          float d = (r - 1.0) * min(size.x, size.y);
+          float rim = exp(-abs(d) * 26.0) * 2.6 + exp(-abs(d) * 7.0) * 0.55;
+          float inside = step(d, 0.0);
+          float halo = (1.0 - inside) * exp(-max(d, 0.0) * 5.0) * 0.35;
+          // Light rushing toward the centre.
+          float depth = log(max(r, 0.02));
+          float flow = fbm(vec3(dir * 3.0, depth * 2.6 + uTime * 2.8));
+          float rays = pow(vnoise(vec3(dir * 9.0, depth * 0.9 + uTime * 3.6)), 4.0);
+          // The interior stays darker than the rim: a hull sliding through has to stand out against it.
+          float core = exp(-max(r, 0.0) * 4.5) * 0.3;
+          vec3 light = vColor.rgb * (rim * 0.8 + halo + inside * (0.06 + flow * flow * 0.5 + rays * 0.6)) + (vColor.rgb * 0.5 + 0.5) * inside * core;
+          light += vec3(0.72) * exp(-abs(d) * 60.0);
+          float fade = 1.0 - smoothstep(1.25, 1.7, max(abs(vP.x), abs(vP.y)));
+          gl_FragColor = vec4(light * fade * smoothstep(0.0, 0.12, vOpen), 1.0);
+        }`,
+    }));
+  }
+
+  add(x: number, y: number, z: number, halfWidth: number, halfHeight: number, nx: number, nz: number, open: number, r: number, g: number, b: number, seed: number): void {
+    if (this.n >= this.capacity) return;
+    this.data.set([x, y, z, halfWidth, nx, nz, halfHeight, open, r, g, b, seed], this.n++ * 12);
+  }
+}

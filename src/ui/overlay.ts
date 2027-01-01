@@ -12,6 +12,8 @@ export interface OverlayState {
   targets: ReadonlySet<number>;
   time: number;
   show: boolean;
+  /** Text beside the cursor while an order waits for its click. */
+  hint: { x: number; y: number; text: string; bad: boolean } | null;
 }
 
 const COLORS: readonly [string, string] = ['#52ccff', '#ff6350'];
@@ -41,6 +43,7 @@ export class Overlay {
     if (!st.show) return;
     const wings = new Map<number, { x: number; y: number; n: number; hull: number; top: number; of: number }>();
     for (const s of world.ships) {
+      if (s.phased) continue;
       const sel = st.selected.has(s.id);
       const marked = st.targets.has(s.id);
       const hover = st.hover === s.id || (s.wing > 0 && world.byId.get(st.hover)?.wing === s.wing);
@@ -79,6 +82,15 @@ export class Overlay {
     }
     const o = st.hover ? world.byId.get(st.hover) : undefined;
     if (o) this.label(o, project(m, o.pos, w, h), focal);
+    if (st.hint) {
+      c.font = '600 14px Bahnschrift, "Roboto Condensed", sans-serif';
+      c.textAlign = 'left';
+      c.fillStyle = st.hint.bad ? '#ff8a72' : '#7df3ff';
+      c.shadowColor = '#000';
+      c.shadowBlur = 5;
+      c.fillText(st.hint.text, st.hint.x + 18, st.hint.y - 10);
+      c.shadowBlur = 0;
+    }
   }
 
   private label(s: Ship, p: ScreenPoint, focal: number): void {
@@ -143,7 +155,7 @@ export class Overlay {
 
   private icon(s: Ship, p: ScreenPoint, m: ArrayLike<number>, w: number, h: number, fade: number, sel: boolean): void {
     const c = this.ctx;
-    const size = { mothership: 15, dreadnought: 10, destroyer: 8, flak: 7, collector: 5, bomber: 4, interceptor: 3.4 }[s.cls];
+    const size = { mothership: 15, titan: 13, dreadnought: 10, destroyer: 8, flak: 7, collector: 5, bomber: 4, interceptor: 3.4 }[s.cls];
     const q = project(m, { x: s.pos.x + s.fwd.x * 60, y: s.pos.y + s.fwd.y * 60, z: s.pos.z + s.fwd.z * 60 }, w, h);
     const a = Math.atan2(q.y - p.y, q.x - p.x) + Math.PI / 2;
     c.save();

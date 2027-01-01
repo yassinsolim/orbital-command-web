@@ -1,13 +1,20 @@
 import * as THREE from 'three';
 import { ENGINES } from '../ships/geometry';
 import { SPECS, isStrike, type ShipClass } from '../ships/specs';
+import { clipPlane, jumpWindows } from '../sim/hyperspace';
 import { type GameEvent, type Ship, type Team, type World } from '../sim/world';
-import { SPRITE, ShieldBatch, ShockBatch, SpriteBatch, StreakBatch } from './batches';
+import { PortalBatch, SPRITE, ShieldBatch, ShockBatch, SpriteBatch, StreakBatch } from './batches';
 import { rockGeometry } from './environment';
 
 export const TEAM_RGB: readonly [readonly [number, number, number], readonly [number, number, number]] = [
   [0.16, 0.72, 1],
   [1, 0.2, 0.14],
+];
+
+/** Hyperspace windows: cyan for the player's side, crimson for the enemy. */
+const PORTAL_RGB: readonly [readonly [number, number, number], readonly [number, number, number]] = [
+  [0.08, 0.86, 1],
+  [1, 0.05, 0.13],
 ];
 
 interface Particle {
@@ -71,6 +78,7 @@ export class Fx {
   readonly streaks = new StreakBatch(16000);
   private readonly shields = new ShieldBatch(90);
   private readonly shocks = new ShockBatch(40);
+  private readonly portals = new PortalBatch(64);
   private readonly particles: Particle[] = [];
   private readonly chunks: Chunk[] = [];
   private readonly trails = new Map<number, Trail>();
@@ -94,7 +102,7 @@ export class Fx {
       rockGeometry(3, 0), new THREE.MeshStandardMaterial({ color: 0x454b55, metalness: 0.7, roughness: 0.5, emissive: 0xff5a18, emissiveIntensity: 0.25, flatShading: true }), MAX_CHUNKS,
     );
     this.debris.frustumCulled = false;
-    this.group.add(this.debris, this.streaks.mesh, this.shields.mesh, this.sprites.mesh, this.shocks.mesh);
+    this.group.add(this.debris, this.portals.mesh, this.streaks.mesh, this.shields.mesh, this.sprites.mesh, this.shocks.mesh);
     // A fixed number of lights, because changing the count recompiles every lit material.
     for (let i = 0; i < 4; i++) {
       const l = new THREE.PointLight(0xffffff, 0, 900, 1.3);
@@ -153,6 +161,16 @@ export class Fx {
       case 'deposit':
         this.glow(e.pos.x, e.pos.y, e.pos.z, 30, 1, 0.7, 0.2, 1, 0.8);
         break;
+      case 'hyperspace': {
+        const [r, g, b] = PORTAL_RGB[e.team];
+        const arrival = e.stage === 'arrive';
+        // Short and small enough on arrival that the hull sliding out stays visible.
+        this.glow(e.pos.x, e.pos.y, e.pos.z, e.radius * (arrival ? 3 : 3.5), r, g, b, arrival ? 1.2 : 1.6, arrival ? 0.4 : 0.9);
+        this.light(e.pos.x, e.pos.y + e.radius, e.pos.z, r, g, b, e.radius * 240);
+        this.sparks(e.pos.x, e.pos.y, e.pos.z, arrival ? 34 : 14, e.radius * 5, 0.9, 0.4 + r * 0.6, 0.4 + g * 0.6, 0.4 + b * 0.6);
+        if (arrival) this.rings.push({ x: e.pos.x, y: e.pos.y, z: e.pos.z, r: e.radius * 4.5, n: new THREE.Vector3(0, 1, 0), age: 0, life: 1.1, team: e.team });
+        break;
+      }
     }
   }
 
@@ -160,6 +178,8 @@ export class Fx {
   update(dt: number, alpha: number, world: World, time: number): void {
     this.frame++;
     this.streaks.material.uniforms.uTime.value = time;
+    this.portals.material.uniforms.uTime.value = time;
+    this.portals.begin();
     this.sprites.begin();
     this.streaks.begin();
     this.shields.begin();
@@ -175,6 +195,7 @@ export class Fx {
     this.drawShips(world, alpha, sample, time);
     this.drawProjectiles(world, alpha, sample);
     this.drawBeams(world, dt, time);
+    this.drawWindows(world, time);
     this.drawTrails(dt);
     this.drawHits(world, dt, alpha);
     this.drawParticles(dt);
@@ -187,6 +208,7 @@ export class Fx {
 
   /** Call after every caller has added its own lines and sprites. */
   flush(): void {
+    this.portals.end();
     this.sprites.end();
     this.streaks.end();
     this.shields.end();
@@ -197,6 +219,8 @@ export class Fx {
 
   private drawShips(world: World, alpha: number, sample: boolean, time: number): void {
     for (const s of world.ships) {
+      if (s.phased) continue;
+      const clip = s.jump ? clipPlane(s.jump) : null;
       const [r, g, b] = TEAM_RGB[s.team];
       const x = s.prev.x + (s.pos.x - s.prev.x) * alpha;
       const y = s.prev.y + (s.pos.y - s.prev.y) * alpha;
@@ -209,6 +233,7 @@ export class Fx {
         const px = x + e[0] * ex + e[4] * ey + e[8] * ez;
         const py = y + e[1] * ex + e[5] * ey + e[9] * ez;
         const pz = z + e[2] * ex + e[6] * ey + e[10] * ez;
+        if (clip && clip[0] * px + clip[2] * pz + clip[3] < 0) continue;
         const k = size * (0.92 + 0.08 * Math.sin(time * 31 + s.id + ex));
         this.sprites.add(px, py, pz, k, r, g, b, power * 0.8);
         // Exhaust plume.
@@ -216,6 +241,11 @@ export class Fx {
         this.streaks.add(px, py, pz, px - e[8] * l, py - e[9] * l, pz - e[10] * l, size * 0.3, size * 0.05, r, g, b, power * 1.1, 0);
       }
       if (isStrike(s.cls)) this.track(s.id, 'fighter', s.team, x, y, z, sample);
+      if (s.spec.aura) this.streaks.ring(x, y, z, s.spec.aura.radius, 1.2, 0.25, 1, 0.6, 0.2 + 0.08 * Math.sin(time * 2.4), 72, true, time * 0.12);
+      if (sample && world.time - s.repairedAt < 0.1 && Math.random() < 0.3) {
+        const a = rnd(s.spec.length * 0.45);
+        this.push(SPRITE.glow, x + e[8] * a + rnd(s.spec.radius * 0.5), y + s.spec.radius * 0.3, z + e[10] * a + rnd(s.spec.radius * 0.5), 0, 14, 0, 0.9, 7, 1, 0.25, 1, 0.55, 1.5);
+      }
       if (s.mining) {
         const o = s.order.type === 'harvest' ? s.order.asteroid : 0;
         const rock = world.asteroids.find((a) => a.id === o);
@@ -298,7 +328,7 @@ export class Fx {
       this.streaks.add(f.x, f.y, f.z, t.x, t.y, t.z, 3.6 * pulse, 2.6 * pulse, 0.55 + r * 0.45, 0.55 + g * 0.45, 0.55 + bl * 0.45, 2.6, 0.5);
       this.sprites.add(f.x, f.y, f.z, 40 * pulse, r, g, bl, 1.3);
       this.sprites.add(f.x, f.y, f.z, 46, r, g, bl, 0.9, SPRITE.flare);
-      const foe = world.byId.get(world.byId.get(b.ship)?.weapons[0].target ?? 0);
+      const foe = world.byId.get(world.byId.get(b.ship)?.weapons[b.weapon].target ?? 0);
       if (foe) {
         const dx = f.x - foe.pos.x;
         const dy = f.y - foe.pos.y;
@@ -314,6 +344,34 @@ export class Fx {
         l.position.set(x + dx * 0.05, y + 25, z + dz * 0.05);
         l.color.setRGB(r + 0.3, g + 0.3, bl + 0.3);
         l.intensity = 2600;
+      }
+    }
+  }
+
+  /** The windows of every jump, and the streaks of light that fall into an entrance or spray out of an exit. */
+  private drawWindows(world: World, time: number): void {
+    for (const j of world.jumps) {
+      const [r, g, b] = PORTAL_RGB[j.team];
+      for (const { pos, nx, nz, w, h, open, exit } of jumpWindows(j)) {
+        this.portals.add(pos.x, pos.y, pos.z, w, h, nx, nz, open, r, g, b, j.ship % 97);
+        this.sprites.add(pos.x, pos.y, pos.z, w * 3.2 * open, r, g, b, 0.1 * open);
+        const reach = j.gap * 3;
+        for (let i = 0; i < 30; i++) {
+          const a = i * 2.399 + j.ship;
+          const rad = 0.35 + ((i * 0.618) % 1) * 0.75;
+          const run = (time * (1 + (i % 5) * 0.22) + i * 0.37) % 1;
+          // Distance along the flight path from the window: negative before an entrance, positive after an exit.
+          const head = exit ? run ** 1.6 * reach : -((1 - run) ** 1.6) * reach;
+          const back = head - reach * (0.1 + 0.2 * (1 - run));
+          const tail = exit ? Math.max(0, back) : back;
+          const spread = 1 + Math.abs(head / reach) * 0.5;
+          const side = Math.cos(a) * rad * w * open * open * spread;
+          const x = pos.x + nz * side;
+          const y = pos.y + Math.sin(a) * rad * h * Math.min(1, open * 2) * spread;
+          const z = pos.z - nx * side;
+          const k = open * Math.sin(run * Math.PI) * 1.5;
+          this.streaks.add(x + nx * head, y, z + nz * head, x + nx * tail, y, z + nz * tail, 1.5, 0.4, 0.3 + r * 0.7, 0.3 + g * 0.7, 0.3 + b * 0.7, k, 0);
+        }
       }
     }
   }
@@ -378,7 +436,7 @@ export class Fx {
       const h = this.hits[i];
       h.age += dt / 0.75;
       const s = world.byId.get(h.ship);
-      if (h.age >= 1 || !s) {
+      if (h.age >= 1 || !s || s.phased) {
         this.hits.splice(i, 1);
         continue;
       }
@@ -453,8 +511,9 @@ export class Fx {
     // Chain reaction: small blasts run along the hull, then the reactor goes.
     const r = spec.radius;
     const big = cls === 'mothership';
-    const steps = big ? 16 : cls === 'dreadnought' ? 10 : 5;
-    const fuse = big ? 2.6 : cls === 'dreadnought' ? 1.3 : 0.55;
+    const capital = cls === 'dreadnought' || cls === 'titan';
+    const steps = big ? 16 : capital ? 10 : 5;
+    const fuse = big ? 2.6 : capital ? 1.3 : 0.55;
     for (let i = 0; i < steps; i++) {
       const t = (i / steps) * fuse;
       const along = (((i * 0.618) % 1) - 0.5) * spec.length * 0.9;
@@ -487,7 +546,7 @@ export class Fx {
         this.chunksAt(pos, vel, big ? 70 : 24, r * 0.13, big ? 130 : 85);
         const n = new THREE.Vector3(rnd(0.5), 1, rnd(0.5)).normalize();
         this.rings.push({ x, y, z, r: r * (big ? 11 : 7), n, age: 0, life: big ? 2.6 : 1.7, team });
-        if (big || cls === 'dreadnought') this.rings.push({ x, y, z, r: r * (big ? 7 : 4.5), n: new THREE.Vector3(fwd.x, fwd.y, fwd.z), age: 0, life: 1.5, team });
+        if (big || capital) this.rings.push({ x, y, z, r: r * (big ? 7 : 4.5), n: new THREE.Vector3(fwd.x, fwd.y, fwd.z), age: 0, life: 1.5, team });
         this.light(x, y + r, z, 1, 0.7, 0.42, r * (big ? 900 : 520));
         const d = this.v.set(x, y, z).distanceTo(this.camera.position);
         const near = Math.max(0, 1 - d / (big ? 4500 : 1100)) * (big ? 1 : 0.45);
