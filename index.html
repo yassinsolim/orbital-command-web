@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="description" content="ORBITAL COMMAND: DREADNOUGHT. Command a 3D space fleet in the browser: capital ships, ion beams, fighter swarms and enemy admirals with their own minds." />
+    <meta name="theme-color" content="#04070c" />
+    <title>ORBITAL COMMAND: DREADNOUGHT</title>
+    <link rel="icon" href="./icon.svg" type="image/svg+xml" />
+  </head>
+  <body>
+    <canvas id="view" aria-label="Battlefield"></canvas>
+    <canvas id="overlay" aria-hidden="true"></canvas>
+    <div id="bars" aria-hidden="true"></div>
+
+    <div id="hud" hidden>
+      <header id="top">
+        <div class="side own">
+          <span class="who" id="own-name">Your fleet</span>
+          <div class="hull"><i id="own-hull"></i><i id="own-shield"></i></div>
+          <span class="num" id="own-count">0</span>
+        </div>
+        <div id="centre">
+          <b id="clock">00:00</b>
+          <span id="status"></span>
+        </div>
+        <div class="side foe">
+          <span class="num" id="foe-count">0</span>
+          <div class="hull"><i id="foe-hull"></i><i id="foe-shield"></i></div>
+          <span class="who" id="foe-name">Enemy</span>
+        </div>
+      </header>
+
+      <nav id="tools" aria-label="View">
+        <button id="b-pause" title="Tactical pause (Space)">Pause</button>
+        <button id="b-sensor" title="Sensor sphere (Tab)">Sensors</button>
+        <button id="b-cine" title="Cinematic camera (C)">Cinema</button>
+        <button id="b-mute" title="Sound (M)">Sound</button>
+        <button id="b-help" title="Controls (H)">Keys</button>
+        <button id="b-exit" title="Leave the battle">Exit</button>
+      </nav>
+
+      <section id="yard" aria-label="Shipyard">
+        <div id="ore"><span>Ore</span><b id="credits">0</b><small id="income"></small></div>
+        <div id="supply"><span>Fleet</span><b id="supply-n">0</b></div>
+        <div id="builds"></div>
+        <div id="queue" aria-label="Build queue"></div>
+      </section>
+
+      <section id="command" aria-label="Selected ships" hidden>
+        <div id="cards"></div>
+        <div id="orders">
+          <div class="row" id="formations" role="group" aria-label="Formation"></div>
+          <div class="row" id="stances" role="group" aria-label="Stance"></div>
+          <div class="row" role="group" aria-label="Orders">
+            <button data-order="attackMove" title="Attack-move: tap A, then click">Attack-move</button>
+            <button data-order="guard" title="Guard: G, then click a friendly ship">Guard</button>
+            <button data-order="stop" title="Stop (S tapped)">Stop</button>
+          </div>
+        </div>
+      </section>
+
+      <ol id="feed" aria-live="polite"></ol>
+      <div id="banner" aria-live="assertive"></div>
+    </div>
+
+    <main id="menu">
+      <div class="panel">
+        <h1><span>Orbital Command</span>Dreadnought</h1>
+        <fieldset id="scenarios"><legend>Battle</legend></fieldset>
+        <fieldset id="admirals"><legend>Enemy admiral</legend></fieldset>
+        <div id="launch">
+          <button id="play">Take command</button>
+          <button id="watch">Watch fleets fight</button>
+        </div>
+        <p id="hint">Best with a mouse and keyboard. Press H in battle for the controls.</p>
+      </div>
+    </main>
+
+    <dialog id="help">
+      <h2>Controls</h2>
+      <dl>
+        <div><dt>Left click, drag</dt><dd>Select a ship, or box a group. Shift adds. Double-click takes every ship of that class on screen.</dd></div>
+        <div><dt>Right click</dt><dd>Move to a point, attack an enemy, guard a friend, mine an asteroid.</dd></div>
+        <div><dt>Shift + right drag</dt><dd>Move above or below the plane.</dd></div>
+        <div><dt>Right drag, wheel</dt><dd>Orbit and zoom.</dd></div>
+        <div><dt>W A S D, screen edge</dt><dd>Pan. Hold A to pan left; tap A for attack-move. Tap S to stop.</dd></div>
+        <div><dt>F</dt><dd>Follow the selection.</dd></div>
+        <div><dt>Tab</dt><dd>Sensor sphere.</dd></div>
+        <div><dt>G</dt><dd>Guard, then click a friendly ship.</dd></div>
+        <div><dt>Z, X</dt><dd>Next formation, next stance.</dd></div>
+        <div><dt>Q</dt><dd>Select every combat ship.</dd></div>
+        <div><dt>1 to 4</dt><dd>Recall a group; press twice to follow it. Shift or Ctrl sets it.</dd></div>
+        <div><dt>C</dt><dd>Cinematic camera.</dd></div>
+        <div><dt>Space</dt><dd>Pause. Orders still work.</dd></div>
+        <div><dt>M, H, Esc</dt><dd>Sound, this list, cancel.</dd></div>
+      </dl>
+      <h3>What beats what</h3>
+      <p>Flak shreds fighters and bombers. Bombers and ion beams break capital ships. Missiles and ion beams beat frigates. Interceptors catch bombers and collectors.</p>
+      <form method="dialog"><button>Back to the battle</button></form>
+    </dialog>
+
+    <dialog id="result">
+      <h2 id="result-title"></h2>
+      <p id="result-text"></p>
+      <table><thead><tr><th></th><th id="r-own">You</th><th id="r-foe">Enemy</th></tr></thead><tbody id="result-rows"></tbody></table>
+      <div class="row"><button id="again">Fight again</button><button id="to-menu">Main menu</button></div>
+    </dialog>
+    <div id="fatal" hidden role="alert"></div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
