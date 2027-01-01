@@ -380,7 +380,7 @@ try {
           });
         }
       }
-      if (s.wave >= 3 && titan && wing && ![...early].some((id) => s.ships.some((k) => k.id === id))) break;
+      if (titan && wing && (s.wave >= 4 || (s.wave >= 3 && ![...early].some((id) => s.ships.some((k) => k.id === id))))) break;
       await page.waitForTimeout(150);
     }
     await resize(viewport);
