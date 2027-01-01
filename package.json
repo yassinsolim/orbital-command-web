@@ -1,6 +1,6 @@
 {
   "name": "orbital-command-web",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "private": true,
   "description": "ORBITAL COMMAND: DREADNOUGHT - a 3D space fleet tactical RTS in the browser",
   "type": "module",
