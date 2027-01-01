@@ -49,4 +49,42 @@ describe('scenarios', () => {
     expect(sizes[WAVES - 1]).toBeGreaterThan(sizes[0] * 2);
     expect(b.world.winner).toBe(0);
   });
+
+  it('Last Stand brings capital ships through hyperspace every third wave and raiders in the late ones', () => {
+    const b = new Battle({ scenario: 'laststand', admiral: 'solis', ally: null, seed: 8 });
+    const jumped: string[][] = [];
+    while (b.world.winner === null && b.world.time < 1000) {
+      const before = b.wave;
+      b.step();
+      if (b.wave === before) continue;
+      const arriving = b.world.ships.filter((s) => s.team === 1 && s.jump);
+      for (const s of arriving) {
+        expect(s.phased).toBe(true);
+        expect(Math.hypot(s.pos.x, s.pos.z)).toBeLessThan(1000);
+      }
+      jumped.push(arriving.map((s) => s.cls));
+      for (const s of b.world.ships) if (s.team === 1) s.hull = 0;
+    }
+    const raid = ['destroyer', 'destroyer'];
+    expect(jumped).toEqual([
+      [], [], ['dreadnought'], [], raid, ['dreadnought', 'dreadnought'], raid, raid, ['titan', 'dreadnought'],
+    ]);
+  });
+
+  it('Last Stand pays a growing bounty once per broken wave', () => {
+    const b = new Battle({ scenario: 'laststand', admiral: 'vane', ally: null, seed: 3 });
+    const paid: [number, number][] = [];
+    while (b.world.winner === null && b.world.time < 1000) {
+      const credits = b.world.teams[0].credits;
+      b.step();
+      for (const e of b.world.events.splice(0)) {
+        if (e.type !== 'bounty') continue;
+        paid.push([e.n, e.amount]);
+        expect(b.world.teams[0].credits - credits).toBeGreaterThanOrEqual(e.amount);
+      }
+      for (const s of b.world.ships) if (s.team === 1) s.hull = 0;
+    }
+    expect(paid.map((p) => p[0])).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+    for (let i = 1; i < paid.length; i++) expect(paid[i][1]).toBeGreaterThan(paid[i - 1][1]);
+  });
 });

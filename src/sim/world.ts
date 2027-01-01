@@ -5,6 +5,10 @@ import {
 import { boidSteer } from './boids';
 import { applyHit } from './combat';
 import { placeFormation, type Formation } from './formations';
+import {
+  JUMP_COOLDOWN, JUMP_TIME, MIN_JUMP, arriveTravel, departTravel, jumpCost, jumpGap, jumpWindows,
+  type Jump, type JumpPhase,
+} from './hyperspace';
 import { Rng } from './rng';
 import { clamp, clone, copy, dist, distSq, dot, localToWorld, normalize, set, turnToward, v3, type V3 } from './vec';
 
@@ -18,7 +22,8 @@ export type Order =
   | { type: 'attackMove'; point: V3 }
   | { type: 'attack'; target: number }
   | { type: 'guard'; ward: number; offset: V3 }
-  | { type: 'harvest'; asteroid: number };
+  | { type: 'harvest'; asteroid: number }
+  | { type: 'jump'; point: V3 };
 
 export type OrderType = Order['type'];
 
@@ -61,6 +66,16 @@ export interface Ship {
   cargo: number;
   mining: boolean;
   phase: number;
+  jump: Jump | null;
+  /** In hyperspace or docked with a jumping carrier: nothing can see, hit or collide with it. */
+  phased: boolean;
+  /** World time at which the jump drive is ready again. */
+  jumpAt: number;
+  /** The Titan whose hangar this craft belongs to, or 0. */
+  carrier: number;
+  hangar: { wing: number; stock: number; build: number; scan: number } | null;
+  /** World time of the last repair by an aura. */
+  repairedAt: number;
 }
 
 export interface Projectile {
@@ -81,6 +96,8 @@ export interface Projectile {
 
 export interface Beam {
   ship: number;
+  /** Index of the lance in the ship's weapons. */
+  weapon: number;
   team: Team;
   from: V3;
   to: V3;
@@ -101,6 +118,8 @@ export interface Asteroid {
 export interface BuildItem {
   cls: ShipClass;
   progress: number;
+  /** Set when the finished ship arrives through hyperspace instead of from the hangar bay. */
+  jump?: { point: V3; cost: number };
 }
 
 export type GameEvent =
@@ -114,7 +133,9 @@ export type GameEvent =
   | { type: 'deposit'; team: Team; amount: number; pos: V3 }
   | { type: 'underAttack'; team: Team; pos: V3; cls: ShipClass }
   | { type: 'comms'; from: string; text: string; team: Team }
-  | { type: 'wave'; n: number; of: number }
+  | { type: 'wave'; n: number; of: number; boss: boolean; raid: boolean }
+  | { type: 'bounty'; n: number; amount: number }
+  | { type: 'hyperspace'; stage: 'open' | 'arrive'; pos: V3; team: Team; radius: number }
   | { type: 'end'; winner: Team };
 
 export interface TeamState {
@@ -146,6 +167,18 @@ const newTeam = (): TeamState => ({
   credits: 0, queue: [], rally: v3(), built: 0, killed: 0, lost: 0, harvested: 0,
 });
 
+/** Key of a beam in `World.beams`. A ship's first lance uses the ship's own id. */
+const beamKey = (ship: number, weapon: number): number => ship + weapon * 1e7;
+
+export interface JumpQuote {
+  /** Ships that can jump now. */
+  ships: Ship[];
+  slots: V3[];
+  cost: number;
+  /** Why the jump is not possible, or null. */
+  refusal: string | null;
+}
+
 /**
  * The whole battle, with no rendering or browser dependency. The player and the admirals drive it through the same
  * commands (`order`, `enqueue`, `setStance`), so the AI cannot do anything a person could not.
@@ -156,6 +189,7 @@ export class World {
   readonly byId = new Map<number, Ship>();
   readonly projectiles: Projectile[] = [];
   readonly beams = new Map<number, Beam>();
+  readonly jumps: Jump[] = [];
   readonly asteroids: Asteroid[] = [];
   readonly teams: [TeamState, TeamState] = [newTeam(), newTeam()];
   /** Filled by `step`, emptied by whoever renders the battle. */
@@ -188,6 +222,8 @@ export class World {
       })),
       speedCap: Infinity, breakT: 0, breakDir: v3(), launchT: 0, lastHit: -99, cargo: 0, mining: false,
       phase: this.rng.next() * Math.PI * 2,
+      jump: null, phased: false, jumpAt: 0, carrier: 0, repairedAt: -1,
+      hangar: spec.hangar ? { wing: this.nextId++, stock: spec.hangar.size, build: 0, scan: 0 } : null,
     };
     this.ships.push(ship);
     this.byId.set(ship.id, ship);
@@ -218,7 +254,8 @@ export class World {
 
   supply(team: Team): number {
     let n = 0;
-    for (const s of this.ships) if (s.team === team) n += s.spec.supply / s.spec.wing;
+    // A carrier's own craft are part of its price and its fleet points.
+    for (const s of this.ships) if (s.team === team && !s.carrier) n += s.spec.supply / s.spec.wing;
     return Math.round(n * 10) / 10;
   }
 
@@ -248,7 +285,97 @@ export class World {
   /** Removes a queued unit and refunds its full price. */
   cancel(team: Team, index: number): void {
     const [item] = this.teams[team].queue.splice(index, 1);
-    if (item) this.teams[team].credits += SPECS[item.cls].cost;
+    if (item) this.teams[team].credits += SPECS[item.cls].cost + (item.jump?.cost ?? 0);
+  }
+
+  /** What a jump of these ships would cost, and where each would come out. */
+  quoteJump(ids: readonly number[], dest: V3, formation: Formation = 'delta'): JumpQuote {
+    const capable = [...this.pick(ids)].filter((s) => s.spec.jump && !s.jump);
+    const none = { ships: [], slots: [], cost: 0 };
+    if (capable.length === 0) return { ...none, refusal: 'No ship with a jump drive' };
+    const ships = capable.filter((s) => this.time >= s.jumpAt && s.launchT <= 0).sort((a, b) => b.spec.radius - a.spec.radius);
+    if (ships.length === 0) {
+      const wait = Math.min(...capable.map((s) => Math.max(s.jumpAt - this.time, s.launchT)));
+      return { ...none, refusal: `Jump drive ready in ${Math.ceil(wait)} s` };
+    }
+    const point = this.inBounds(dest);
+    const centre = v3();
+    for (const s of ships) {
+      centre.x += s.pos.x / ships.length;
+      centre.y += s.pos.y / ships.length;
+      centre.z += s.pos.z / ships.length;
+    }
+    const slots = placeFormation(formation, ships.length, this.spacing(ships.map((s) => [s])), point, v3(point.x - centre.x, 0, point.z - centre.z));
+    const cost = ships.reduce((n, s, i) => n + jumpCost(s.spec.supply, dist(s.pos, slots[i])), 0);
+    const refusal = dist(centre, point) < MIN_JUMP ? 'Too close to jump' : this.teams[ships[0].team].credits < cost ? 'Not enough ore to jump' : null;
+    return { ships, slots, cost, refusal };
+  }
+
+  /** Sends every ready ship with a jump drive through hyperspace. Returns why it was refused, or null. */
+  orderJump(ids: readonly number[], dest: V3, formation: Formation = 'delta'): string | null {
+    const q = this.quoteJump(ids, dest, formation);
+    if (q.refusal) return q.refusal;
+    this.teams[q.ships[0].team].credits -= q.cost;
+    q.ships.forEach((s, i) => {
+      const to = q.slots[i];
+      const fwd = v3(to.x - s.pos.x, 0, to.z - s.pos.z);
+      if (normalize(fwd) < 1) copy(fwd, s.fwd);
+      s.order = { type: 'jump', point: clone(to) };
+      s.target = 0;
+      s.jump = {
+        ship: s.id, team: s.team, from: { at: clone(s.pos), fwd: clone(s.fwd) }, to: { at: to, fwd },
+        phase: 'open', t: 0, gap: jumpGap(s.spec.length, s.spec.radius), radius: s.spec.radius,
+      };
+      this.jumps.push(s.jump);
+    });
+    return null;
+  }
+
+  /** Brings a new ship in from outside the battlefield through a window of its own. `delay` holds the window back. */
+  arrive(cls: ShipClass, team: Team, at: V3, fwd: V3, delay = 0): Ship {
+    const s = this.spawn(cls, team, at, fwd);
+    s.phased = true;
+    s.order = { type: 'jump', point: clone(at) };
+    s.jump = {
+      ship: s.id, team, from: null, to: { at: clone(at), fwd: clone(s.fwd) },
+      phase: 'open', t: -delay, gap: jumpGap(s.spec.length, s.spec.radius), radius: s.spec.radius,
+    };
+    this.jumps.push(s.jump);
+    return s;
+  }
+
+  /** What it would cost to have every queued capital ship arrive at `dest`, after refunds of earlier routes. */
+  quoteQueue(team: Team, dest: V3): { cost: number; refusal: string | null } {
+    const t = this.teams[team];
+    const home = this.mothership(team);
+    const items = t.queue.filter((q) => SPECS[q.cls].jump);
+    if (!home || items.length === 0) return { cost: 0, refusal: 'No capital ship in the queue' };
+    const d = dist(home.pos, this.inBounds(dest));
+    const cost = items.reduce((n, q) => n + jumpCost(SPECS[q.cls].supply, d) - (q.jump?.cost ?? 0), 0);
+    return { cost, refusal: d < MIN_JUMP ? 'Too close to jump' : t.credits < cost ? 'Not enough ore to jump' : null };
+  }
+
+  /** Routes the capital ships in the build queue through hyperspace: each comes out at `dest` when it is finished. */
+  routeQueue(team: Team, dest: V3): string | null {
+    const { cost, refusal } = this.quoteQueue(team, dest);
+    if (refusal) return refusal;
+    const t = this.teams[team];
+    const home = this.mothership(team)!;
+    const point = this.inBounds(dest);
+    const items = t.queue.filter((q) => SPECS[q.cls].jump);
+    const spacing = Math.max(...items.map((q) => SPECS[q.cls].radius)) * 2.5;
+    const slots = placeFormation('delta', items.length, spacing, point, v3(point.x - home.pos.x, 0, point.z - home.pos.z));
+    t.credits -= cost;
+    items.forEach((q, i) => {
+      q.jump = { point: slots[i], cost: jumpCost(SPECS[q.cls].supply, dist(home.pos, point)) };
+    });
+    return null;
+  }
+
+  private inBounds(dest: V3): V3 {
+    const r = Math.hypot(dest.x, dest.z);
+    const k = r > WORLD_RADIUS ? WORLD_RADIUS / r : 1;
+    return v3(dest.x * k, clamp(dest.y, -900, 900), dest.z * k);
   }
 
   setStance(ids: readonly number[], stance: Stance): void {
@@ -309,10 +436,7 @@ export class World {
     }
     const heading = v3(dest.x - centre.x, 0, dest.z - centre.z);
     if (Math.hypot(heading.x, heading.z) < 1) copy(heading, units[0][0].fwd);
-    const point = clone(dest);
-    const r = Math.hypot(point.x, point.z);
-    if (r > WORLD_RADIUS) set(point, (point.x / r) * WORLD_RADIUS, point.y, (point.z / r) * WORLD_RADIUS);
-    point.y = clamp(point.y, -900, 900);
+    const point = this.inBounds(dest);
     const slots = placeFormation(formation, units.length, this.spacing(units), point, heading);
     let cap = Infinity;
     for (const u of units) if (!isStrike(u[0].cls)) cap = Math.min(cap, u[0].spec.speed * 1.05);
@@ -375,27 +499,173 @@ export class World {
       if (isStrike(s.cls)) this.strike[s.team].push(s);
     }
     for (const s of this.ships) {
-      if (s.hull <= 0) continue;
+      if (s.hull <= 0 || (s.phased && !s.jump)) continue;
       if (s.shield < s.spec.shield && this.time - s.lastHit > 6) {
         s.shield = Math.min(s.spec.shield, s.shield + s.spec.regen * dt);
       }
-      if (s.launchT > 0) this.launch(s, dt);
+      if (s.jump) this.warp(s, s.jump, dt);
+      else if (s.launchT > 0) this.launch(s, dt);
       else if (s.cls === 'collector') this.collect(s, dt);
       else {
         this.acquire(s, dt);
         if (isStrike(s.cls)) this.flyStrike(s, dt);
         else this.flyCapital(s, dt);
       }
-      this.fireWeapons(s, dt);
+      if (!s.jump || s.jump.phase === 'open') {
+        if (!s.phased) this.fireWeapons(s, dt);
+        if (s.hangar && !s.jump) this.runHangar(s, s.hangar, dt);
+      }
       s.pos.x += s.vel.x * dt;
       s.pos.y += s.vel.y * dt;
       s.pos.z += s.vel.z * dt;
     }
+    this.repair(dt);
+    this.closeWindows(dt);
     this.separate(dt);
     this.moveProjectiles(dt);
     this.produce(0, dt);
     this.produce(1, dt);
     this.bury();
+  }
+
+  // ---- Hyperspace and carriers --------------------------------------------------------------------------------------
+
+  /** Flies one ship through its jump. The ship sets its own velocity, so the picture stays smooth between ticks. */
+  private warp(s: Ship, j: Jump, dt: number): void {
+    const next = (phase: JumpPhase): void => {
+      j.phase = phase;
+      j.t = 0;
+    };
+    const fly = (g: { at: V3; fwd: V3 }, d: number): void => {
+      set(s.vel, (g.at.x + g.fwd.x * d - s.pos.x) / dt, (g.at.y + g.fwd.y * d - s.pos.y) / dt, (g.at.z + g.fwd.z * d - s.pos.z) / dt);
+    };
+    const waiting = j.t <= 0;
+    j.t += dt;
+    switch (j.phase) {
+      case 'open':
+        if (waiting && j.t > 0) for (const w of jumpWindows(j)) this.events.push({ type: 'hyperspace', stage: 'open', pos: w.pos, team: s.team, radius: s.spec.radius });
+        if (j.from) {
+          this.accelerate(s, 0, 0, 0, s.spec.accel * 2 * dt);
+          copy(j.from.at, s.pos);
+          copy(j.from.fwd, s.fwd);
+        } else set(s.vel, 0, 0, 0);
+        if (j.t < JUMP_TIME.open) return;
+        if (!j.from) {
+          this.emerge(s, j);
+          next('arrive');
+          return;
+        }
+        for (let i = 0; i < s.weapons.length; i++) {
+          this.beams.delete(beamKey(s.id, i));
+          s.weapons[i].phase = 'ready';
+        }
+        next('depart');
+        return;
+      case 'depart':
+        fly(j.from!, departTravel(j));
+        if (j.t < JUMP_TIME.depart) return;
+        s.phased = true;
+        // Hangar craft dock for the jump.
+        for (const c of this.craft(s)) if (dist(c.pos, s.pos) < 700) c.phased = true;
+        next('transit');
+        return;
+      case 'transit':
+        set(s.vel, 0, 0, 0);
+        if (j.t < JUMP_TIME.transit) return;
+        this.emerge(s, j);
+        next('arrive');
+        return;
+      case 'arrive':
+        fly(j.to, -arriveTravel(j));
+        if (j.t < JUMP_TIME.arrive) return;
+        copy(s.pos, j.to.at);
+        set(s.vel, 0, 0, 0);
+        s.jump = null;
+        s.jumpAt = this.time + JUMP_COOLDOWN;
+        // An order given during the jump stands. A stop means "here".
+        if (s.order.type === 'jump' || s.order.type === 'idle') this.idle(s, s.pos);
+        this.undock(s);
+        next('close');
+    }
+  }
+
+  private emerge(s: Ship, j: Jump): void {
+    const d = -2 * j.gap;
+    const { at, fwd } = j.to;
+    set(s.pos, at.x + fwd.x * d, at.y + fwd.y * d, at.z + fwd.z * d);
+    copy(s.prev, s.pos);
+    copy(s.fwd, fwd);
+    copy(s.prevFwd, fwd);
+    s.roll = s.prevRoll = 0;
+    s.phased = false;
+    this.events.push({ type: 'hyperspace', stage: 'arrive', pos: clone(at), team: s.team, radius: s.spec.radius });
+  }
+
+  private closeWindows(dt: number): void {
+    for (let i = this.jumps.length - 1; i >= 0; i--) {
+      const j = this.jumps[i];
+      if (j.phase === 'close' && (j.t += dt) >= JUMP_TIME.close) this.jumps.splice(i, 1);
+    }
+  }
+
+  private craft(s: Ship): Ship[] {
+    return s.hangar ? this.ships.filter((c) => c.carrier === s.id) : [];
+  }
+
+  /** Puts docked craft back into space around their carrier. */
+  private undock(s: Ship): void {
+    const docked = this.craft(s).filter((c) => c.phased);
+    docked.forEach((c, i) => {
+      const a = (i / docked.length) * Math.PI * 2;
+      const r = s.spec.radius + 35;
+      set(c.pos, s.pos.x + Math.cos(a) * r, s.pos.y + 25, s.pos.z + Math.sin(a) * r);
+      copy(c.prev, c.pos);
+      copy(c.fwd, s.fwd);
+      copy(c.prevFwd, s.fwd);
+      c.phased = false;
+    });
+    this.orderGuard(docked.map((c) => c.id), s.id);
+  }
+
+  /** Launches the carrier's wing when an enemy comes near, replaces lost craft, and calls idle craft back. */
+  private runHangar(s: Ship, h: NonNullable<Ship['hangar']>, dt: number): void {
+    const bay = s.spec.hangar!;
+    h.scan -= dt;
+    if (s.launchT > 0 || h.scan > 0) return;
+    h.scan += 1;
+    const out = this.craft(s);
+    if (h.stock + out.length < bay.size && ++h.build >= bay.rebuild) {
+      h.build = 0;
+      h.stock++;
+    }
+    const stray = out.filter((c) => c.order.type === 'idle' && c.target === 0 && c.launchT <= 0);
+    if (stray.length > 0) this.orderGuard(stray.map((c) => c.id), s.id);
+    if (h.stock === 0 || !this.bestTarget(s, s.spec.weapons[0], s.pos, s.spec.sensor)) return;
+    const made: number[] = [];
+    for (; h.stock > 0; h.stock--) {
+      const side = h.stock % 2 ? 1 : -1;
+      const at = localToWorld(v3(), s.pos, s.fwd, side * 9, -6, s.spec.length * 0.3 + h.stock * 9);
+      const c = this.spawn(bay.cls, s.team, at, s.fwd, h.wing);
+      c.carrier = s.id;
+      c.launchT = 0.9;
+      made.push(c.id);
+    }
+    this.orderGuard(made, s.id);
+  }
+
+  /** Repair auras mend hulls, not shields. A ship inside two auras gains nothing from the second. */
+  private repair(dt: number): void {
+    for (const t of this.ships) {
+      const aura = t.spec.aura;
+      if (!aura || t.hull <= 0 || t.phased) continue;
+      for (const s of this.ships) {
+        if (s === t || s.team !== t.team || s.phased || s.hull <= 0 || s.hull >= s.spec.hull || s.repairedAt === this.time) continue;
+        const r = aura.radius + s.spec.radius;
+        if (distSq(s.pos, t.pos) > r * r) continue;
+        s.hull = Math.min(s.spec.hull, s.hull + Math.min(aura.rate, s.spec.hull * aura.share) * dt);
+        s.repairedAt = this.time;
+      }
+    }
   }
 
   private launch(s: Ship, dt: number): void {
@@ -438,11 +708,11 @@ export class World {
     s.target = this.bestTarget(s, s.spec.weapons[0], centre, radius)?.id ?? 0;
   }
 
-  private bestTarget(s: Ship, w: WeaponSpec, centre: V3, radius: number): Ship | undefined {
+  private bestTarget(s: Ship, w: WeaponSpec, centre: V3, radius: number, inArc = false): Ship | undefined {
     let best: Ship | undefined;
     let bestScore = 0;
     for (const e of this.ships) {
-      if (e.team === s.team || e.hull <= 0) continue;
+      if (e.team === s.team || e.hull <= 0 || e.phased || (inArc && !this.bears(s, w, e, 0))) continue;
       const reach = radius + e.spec.radius;
       if (distSq(centre, e.pos) > reach * reach) continue;
       const score = DAMAGE_TABLE[w.kind][e.spec.armour] / (dist(s.pos, e.pos) + 120);
@@ -554,7 +824,7 @@ export class World {
   /** Bends the steering vector in `A` around large hulls ahead. */
   private avoidCapitals(s: Ship, foe: Ship | undefined): void {
     for (const o of this.ships) {
-      if (o.spec.radius < 18) continue;
+      if (o.spec.radius < 18 || o.phased) continue;
       const r = o.spec.radius * (o === foe ? 0.7 : 0.95) + 22;
       const d2 = distSq(s.pos, o.pos);
       if (d2 > r * r) continue;
@@ -582,10 +852,10 @@ export class World {
     const n = this.ships.length;
     for (let i = 0; i < n; i++) {
       const a = this.ships[i];
-      if (isStrike(a.cls) || a.launchT > 0) continue;
+      if (isStrike(a.cls) || a.launchT > 0 || a.jump) continue;
       for (let j = i + 1; j < n; j++) {
         const b = this.ships[j];
-        if (isStrike(b.cls) || b.launchT > 0) continue;
+        if (isStrike(b.cls) || b.launchT > 0 || b.jump) continue;
         const min = (a.spec.radius + b.spec.radius) * 1.05;
         const d2 = distSq(a.pos, b.pos);
         if (d2 >= min * min) continue;
@@ -672,6 +942,12 @@ export class World {
     if (item.progress < 1) return;
     t.queue.shift();
     t.built++;
+    if (item.jump) {
+      const { point } = item.jump;
+      this.arrive(item.cls, team, point, v3(point.x - m.pos.x, 0, point.z - m.pos.z));
+      this.events.push({ type: 'built', cls: item.cls, team, pos: clone(m.pos) });
+      return;
+    }
     // Out of the forward hangar bay, then to the rally point.
     const bay = localToWorld(v3(), m.pos, m.fwd, 0, -14, 90);
     const made = this.spawnUnit(item.cls, team, bay, m.fwd);
@@ -687,11 +963,11 @@ export class World {
       const w = s.spec.weapons[i];
       const st = s.weapons[i];
       st.t -= dt;
+      st.scan -= dt;
       if (w.kind === 'ion') {
-        this.fireIon(s, w, st, dt);
+        this.fireIon(s, w, i, dt);
         continue;
       }
-      st.scan -= dt;
       if (st.t > 0) continue;
       const foe = this.weaponTarget(s, w, st);
       if (!foe) {
@@ -712,17 +988,17 @@ export class World {
 
   private inReach(s: Ship, w: WeaponSpec, e: Ship): boolean {
     const r = w.range + e.spec.radius;
-    return e.hull > 0 && distSq(s.pos, e.pos) <= r * r;
+    return e.hull > 0 && !e.phased && distSq(s.pos, e.pos) <= r * r;
   }
 
   /** The ship target when this weapon can hurt it, otherwise the best thing in range. */
   private weaponTarget(s: Ship, w: WeaponSpec, st: WeaponState): Ship | undefined {
     const main = this.byId.get(s.target);
-    if (main && this.inReach(s, w, main) && (s.order.type === 'attack' || DAMAGE_TABLE[w.kind][main.spec.armour] >= 0.3)) return main;
+    if (main && this.inReach(s, w, main) && (!w.broadside || this.bears(s, w, main, 0)) && (s.order.type === 'attack' || DAMAGE_TABLE[w.kind][main.spec.armour] >= 0.3)) return main;
     const held = this.byId.get(st.target);
     if (st.scan > 0) return held && this.inReach(s, w, held) ? held : undefined;
     st.scan = this.rng.range(0.25, 0.5);
-    const best = this.bestTarget(s, w, s.pos, w.range);
+    const best = this.bestTarget(s, w, s.pos, w.range, w.broadside);
     st.target = best?.id ?? 0;
     return best;
   }
@@ -784,7 +1060,7 @@ export class World {
     copy(p.prev, p.pos);
     p.age += dt;
     let foe = this.byId.get(p.target);
-    if (foe && foe.hull <= 0) foe = undefined;
+    if (foe && (foe.hull <= 0 || foe.phased)) foe = undefined;
     const guided = p.kind === 'missile' || p.kind === 'torpedo';
     if (guided) {
       if (!foe && (foe = this.nearestEnemy(p))) p.target = foe.id;
@@ -832,7 +1108,7 @@ export class World {
     let best: Ship | undefined;
     let d = 260 * 260;
     for (const e of this.ships) {
-      if (e.team === p.team || e.hull <= 0) continue;
+      if (e.team === p.team || e.hull <= 0 || e.phased) continue;
       const q = distSq(e.pos, p.pos);
       if (q < d) {
         d = q;
@@ -842,29 +1118,31 @@ export class World {
     return best;
   }
 
-  private fireIon(s: Ship, w: WeaponSpec, st: WeaponState, dt: number): void {
+  private fireIon(s: Ship, w: WeaponSpec, index: number, dt: number): void {
+    const st = s.weapons[index];
+    const key = beamKey(s.id, index);
     const muzzle = localToWorld(D, s.pos, s.fwd, w.mounts[0][0], w.mounts[0][1], w.mounts[0][2]);
     let foe = this.byId.get(st.target);
-    if (foe && foe.hull <= 0) foe = undefined;
+    if (foe && (foe.hull <= 0 || foe.phased)) foe = undefined;
     if (st.phase === 'ready') {
       if (st.t > 0) return;
       foe = this.weaponTarget(s, w, st);
       // Not worth a shot at strike craft unless ordered.
       if (!foe || (isStrike(foe.cls) && s.order.type !== 'attack')) return;
-      if (this.aim(s, foe) < 0.97) return;
+      if (!this.bears(s, w, foe, 0)) return;
       st.target = foe.id;
       st.phase = 'charge';
       st.t = w.charge!;
-      this.beams.set(s.id, { ship: s.id, team: s.team, from: clone(muzzle), to: clone(foe.pos), charge: 0, firing: false, age: 0 });
+      this.beams.set(key, { ship: s.id, weapon: index, team: s.team, from: clone(muzzle), to: clone(foe.pos), charge: 0, firing: false, age: 0 });
       this.events.push({ type: 'charge', pos: clone(muzzle), team: s.team });
       return;
     }
-    const beam = this.beams.get(s.id)!;
+    const beam = this.beams.get(key)!;
     beam.age += dt;
     copy(beam.from, muzzle);
-    if (!foe || this.aim(s, foe) < 0.8 || !this.inReach(s, { ...w, range: w.range * 1.15 }, foe)) {
+    if (!foe || !this.bears(s, w, foe, 0.17) || !this.inReach(s, { ...w, range: w.range * 1.15 }, foe)) {
       // Lost the target: a charging cannon keeps most of its charge, a firing one goes cold.
-      this.beams.delete(s.id);
+      this.beams.delete(key);
       st.t = st.phase === 'charge' ? 0.6 : w.cooldown;
       st.phase = 'ready';
       st.target = 0;
@@ -891,7 +1169,7 @@ export class World {
     set(beam.to, muzzle.x + dir.x * reach, muzzle.y + dir.y * reach, muzzle.z + dir.z * reach);
     const from = beam.from;
     for (const e of this.ships) {
-      if (e.team === s.team || e.hull <= 0) continue;
+      if (e.team === s.team || e.hull <= 0 || e.phased) continue;
       set(B, e.pos.x - from.x, e.pos.y - from.y, e.pos.z - from.z);
       const along = dot(B, dir);
       if (along < 0 || along > reach + e.spec.radius) continue;
@@ -901,21 +1179,27 @@ export class World {
       this.damage(e, w.damage * dt * (e === foe ? 1 : 0.5), 'ion', s.team, at);
     }
     if (st.t <= 0) {
-      this.beams.delete(s.id);
+      this.beams.delete(key);
       st.phase = 'ready';
       st.t = w.cooldown * this.rng.range(0.9, 1.15);
       st.target = 0;
     }
   }
 
-  private aim(s: Ship, foe: Ship): number {
+  /**
+   * Whether an ion lance can point at a target. A spine lance needs the whole ship aimed; a broadside lance covers its
+   * own flank and a little past the bow and stern, so both lances of a Titan meet on a target dead ahead.
+   */
+  private bears(s: Ship, w: WeaponSpec, foe: Ship, slack: number): boolean {
     set(A, foe.pos.x - s.pos.x, foe.pos.y - s.pos.y, foe.pos.z - s.pos.z);
     normalize(A);
-    return dot(A, s.fwd);
+    if (!w.broadside) return dot(A, s.fwd) >= 0.97 - slack;
+    const port = (A.x * s.fwd.z - A.z * s.fwd.x) / (Math.hypot(s.fwd.x, s.fwd.z) || 1);
+    return port * Math.sign(w.mounts[0][0]) >= -0.26 - slack;
   }
 
   damage(e: Ship, raw: number, kind: DamageKind, by: Team, at: V3): void {
-    if (e.hull <= 0) return;
+    if (e.hull <= 0 || e.phased) return;
     const soaked = applyHit(e, raw, kind, e.spec.armour);
     e.lastHit = this.time;
     if (soaked > 0) this.events.push({ type: 'shieldHit', ship: e.id, pos: clone(at), power: soaked });
@@ -940,7 +1224,16 @@ export class World {
         continue;
       }
       this.byId.delete(s.id);
-      this.beams.delete(s.id);
+      for (let w = 0; w < s.weapons.length; w++) this.beams.delete(beamKey(s.id, w));
+      if (s.jump) {
+        s.jump.phase = 'close';
+        s.jump.t = 0;
+      }
+      if (s.hangar) {
+        // Craft docked in a carrier that dies on arrival get out; the wing then fights on by itself.
+        this.undock(s);
+        for (const c of this.craft(s)) c.carrier = 0;
+      }
       this.events.push({ type: 'death', cls: s.cls, team: s.team, pos: clone(s.pos), vel: clone(s.vel), fwd: clone(s.fwd), id: s.id });
       if (s.cls === 'mothership' && this.winner === null) this.finish(s.team === 0 ? 1 : 0);
     }

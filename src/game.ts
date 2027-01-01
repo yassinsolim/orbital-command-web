@@ -36,7 +36,12 @@ export interface Snapshot {
   fps: number;
   pixelRatio: number;
   projectiles: number;
-  ships: { id: number; cls: ShipClass; team: number; hull: number; shield: number; order: string; pos: V3; x: number; y: number; depth: number }[];
+  wave: number;
+  jumps: { ship: number; team: number; phase: string; to: V3 }[];
+  ships: {
+    id: number; cls: ShipClass; team: number; hull: number; shield: number; order: string; pos: V3; x: number; y: number; depth: number;
+    phased: boolean; jumpReady: boolean; carrier: number;
+  }[];
 }
 
 export class Game {
@@ -62,6 +67,8 @@ export class Game {
   private armed: Armed = null;
   private hover = 0;
   private lift: { at: V3; y: number } | null = null;
+  /** Where the armed jump would go and what it would cost. */
+  private plan: { slots: V3[]; cost: number; refusal: string | null } | null = null;
   private readonly markers: Marker[] = [];
   private readonly vp = new THREE.Matrix4();
   private readonly ray = new THREE.Vector3();
@@ -78,6 +85,7 @@ export class Game {
       formation: (f) => this.setFormation(f),
       stance: (s) => this.setStance(s),
       order: (o) => this.key(o),
+      route: () => this.arm(this.armed === 'route' ? null : 'route'),
       select: (cls) => this.select(this.own().filter((s) => s.cls === cls && this.selected.has(s.id))),
     });
     this.input = new Input(canvas, {
@@ -248,6 +256,7 @@ export class Game {
     for (const id of this.selected) if (!w.byId.has(id)) this.selected.delete(id);
 
     this.scene.prepare(w, alpha, halted ? 0 : dt, this.time, this.rig.sensorBlend);
+    this.planJump(w);
     this.holograms(w, dt);
     this.scene.present(dt, this.time, this.rig.sensorBlend);
 
@@ -263,11 +272,21 @@ export class Game {
     }
     this.overlay.draw(w, this.vp.elements, this.focal(), {
       selected: this.selected, hover: this.hover, box: this.input.dragBox, sensor: this.rig.sensorBlend, targets, time: this.time, show: !this.rig.cinematic,
+      hint: this.plan && { ...this.input.mouse, text: this.plan.refusal ?? `Jump: ${this.plan.cost} ore`, bad: this.plan.refusal !== null },
     });
     if (this.time >= this.hudAt) {
       this.hudAt = this.time + 0.12;
       this.hud.update(this.battle, this.chosen(), this.formation, this.paused);
     }
+  }
+
+  private planJump(w: World): void {
+    this.plan = null;
+    if ((this.armed !== 'jump' && this.armed !== 'route') || this.rig.cinematic) return;
+    const at = this.groundAt(this.input.mouse.x, this.input.mouse.y);
+    if (!at) return;
+    if (this.armed === 'jump') this.plan = w.quoteJump([...this.selected], at, this.formation);
+    else this.plan = { ...w.quoteQueue(0, at), slots: [at] };
   }
 
   /** Order lines, waypoint rings, altitude stems and weapon ranges. Drawn as light in the 3D scene. */
@@ -290,6 +309,13 @@ export class Game {
       s.add(m.pos.x, m.pos.y, m.pos.z, m.pos.x, m.pos.y + size * 1.5, m.pos.z, 1.1, 0.2, r, g, b, (1 - k) * 1.3, 0);
     }
     if (this.rig.cinematic) return;
+    if (this.plan) {
+      const [r, g, b] = this.plan.refusal ? [1, 0.3, 0.2] : [0.1, 0.9, 1];
+      for (const p of this.plan.slots) {
+        s.ring(p.x, p.y, p.z, 46, 1.4, r, g, b, 1.1, 40, true, this.time * 0.5);
+        s.add(p.x, p.y, p.z, p.x, p.y + 110, p.z, 1.6, 0.3, r, g, b, 1.1, 0);
+      }
+    }
     const sensor = this.rig.sensorBlend;
     let ranges = 0;
     const chosenUnits = new Set(this.chosen().map((c) => c.wing || c.id)).size;
@@ -297,6 +323,7 @@ export class Game {
     const faint = 1 / Math.sqrt(Math.max(1, chosenUnits / 3));
     const wings = new Set<number>();
     for (const ship of w.ships) {
+      if (ship.phased) continue;
       const sel = this.selected.has(ship.id);
       if (ship.wing) {
         // One line per wing is enough.
@@ -353,7 +380,7 @@ export class Game {
   }
 
   private shipAt(x: number, y: number, ships: readonly Ship[]): Ship | undefined {
-    return pick(ships, (s) => s.spec.radius, x, y, this.vp.elements, window.innerWidth, window.innerHeight, this.focal());
+    return pick(ships.filter((s) => !s.phased), (s) => s.spec.radius, x, y, this.vp.elements, window.innerWidth, window.innerHeight, this.focal());
   }
 
   private updateHover(w: World): void {
@@ -383,6 +410,10 @@ export class Game {
   private click(x: number, y: number, add: boolean): void {
     if (this.mode !== 'play' || this.rig.cinematic) return;
     const w = this.battle.world;
+    if (this.armed === 'jump' || this.armed === 'route') {
+      this.jump(this.armed, this.groundAt(x, y));
+      return;
+    }
     if (this.armed === 'attackMove') {
       const foe = this.shipAt(x, y, w.ships.filter((s) => s.team === 1));
       if (foe) this.attack(foe);
@@ -419,8 +450,9 @@ export class Game {
   }
 
   private context(x: number, y: number, lift: number): void {
-    if (this.mode !== 'play' || this.rig.cinematic || this.selected.size === 0) return;
+    if (this.mode !== 'play' || this.rig.cinematic) return;
     this.arm(null);
+    if (this.selected.size === 0) return;
     const w = this.battle.world;
     const ids = [...this.selected];
     if (lift === 0) {
@@ -469,6 +501,21 @@ export class Game {
     this.audio.ui('order');
   }
 
+  /** A refused jump stays armed, so that the next click can correct it. */
+  private jump(kind: 'jump' | 'route', p: V3 | null): void {
+    const w = this.battle.world;
+    const refused = !p ? 'No jump point there' : kind === 'jump' ? w.orderJump([...this.selected], p, this.formation) : w.routeQueue(0, p);
+    if (refused) {
+      this.hud.alert(refused);
+      this.audio.ui('error');
+      return;
+    }
+    this.mark(p!, false);
+    this.audio.ui('order');
+    this.arm(null);
+    this.hudAt = 0;
+  }
+
   private liftHeight(at: V3, px: number): number {
     const d = this.scene.camera.position.distanceTo(this.ray.set(at.x, at.y, at.z));
     return Math.max(-900, Math.min(900, (px * d) / this.focal()));
@@ -491,6 +538,7 @@ export class Game {
     this.armed = a;
     $('view').classList.toggle('armed', a !== null);
     for (const b of document.querySelectorAll<HTMLElement>('[data-order]')) b.setAttribute('aria-pressed', String(a !== null && b.dataset.order === a));
+    $('b-route').setAttribute('aria-pressed', String(a === 'route'));
   }
 
   private group(n: number, assign: boolean): void {
@@ -589,6 +637,16 @@ export class Game {
       case 'formation':
         this.setFormation(FORMATIONS[(FORMATIONS.indexOf(this.formation) + 1) % FORMATIONS.length]);
         return;
+      case 'jump': {
+        const drive = this.chosen().some((s) => s.spec.jump);
+        if (drive) this.arm('jump');
+        else if (this.battle.world.teams[0].queue.some((q) => SPECS[q.cls].jump)) this.arm('route');
+        else {
+          this.hud.alert('Select or queue a capital ship to jump');
+          this.audio.ui('error');
+        }
+        return;
+      }
     }
     if (this.selected.size === 0) return;
     switch (k) {
@@ -624,15 +682,19 @@ export class Game {
     return {
       mode: this.mode, time: w.time, paused: this.paused, sensor: this.rig.sensorBlend, cinematic: this.rig.cinematic,
       credits: w.teams[0].credits, queue: w.teams[0].queue.length, selected: [...this.selected], winner: w.winner, fps: this.fps,
-      pixelRatio: this.scene.pixelRatio, projectiles: w.projectiles.length,
+      pixelRatio: this.scene.pixelRatio, projectiles: w.projectiles.length, wave: this.battle.wave,
+      jumps: w.jumps.map((j) => ({ ship: j.ship, team: j.team, phase: j.phase, to: { ...j.to.at } })),
       ships: w.ships.map((s) => {
         const p = project(this.vp.elements, s.pos, window.innerWidth, window.innerHeight);
-        return { id: s.id, cls: s.cls, team: s.team, hull: s.hull, shield: s.shield, order: s.order.type, pos: { ...s.pos }, ...p };
+        return {
+          id: s.id, cls: s.cls, team: s.team, hull: s.hull, shield: s.shield, order: s.order.type, pos: { ...s.pos }, ...p,
+          phased: s.phased, jumpReady: s.spec.jump === true && !s.jump && w.time >= s.jumpAt, carrier: s.carrier,
+        };
       }),
     };
   }
 }
 
-const EMPTY_OVERLAY = { selected: new Set<number>(), hover: 0, box: null, sensor: 0, targets: new Set<number>(), time: 0, show: false };
+const EMPTY_OVERLAY = { selected: new Set<number>(), hover: 0, box: null, sensor: 0, targets: new Set<number>(), time: 0, show: false, hint: null };
 const isWarship = (s: Ship): boolean => isStrike(s.cls) || (s.spec.weapons.length > 0 && s.cls !== 'mothership');
 const newSeed = (): number => Math.floor(Math.random() * 2 ** 31);

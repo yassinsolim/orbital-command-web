@@ -1,6 +1,7 @@
 import { type Rect } from './projection';
 
-export type Armed = 'attackMove' | 'guard' | null;
+/** `jump` sends the selection through hyperspace; `route` does so with the capital ships in the build queue. */
+export type Armed = 'attackMove' | 'guard' | 'jump' | 'route' | null;
 
 export interface InputHandlers {
   click(x: number, y: number, add: boolean): void;
@@ -16,10 +17,10 @@ export interface InputHandlers {
 }
 
 export type KeyAction =
-  | 'attackMove' | 'stop' | 'guard' | 'focus' | 'sensor' | 'pause' | 'cinema' | 'mute' | 'help' | 'escape' | 'formation' | 'stance' | 'army';
+  | 'attackMove' | 'stop' | 'guard' | 'jump' | 'focus' | 'sensor' | 'pause' | 'cinema' | 'mute' | 'help' | 'escape' | 'formation' | 'stance' | 'army';
 
 const KEYS: Record<string, KeyAction> = {
-  KeyG: 'guard', KeyF: 'focus', Tab: 'sensor', Space: 'pause', KeyC: 'cinema', KeyM: 'mute', KeyH: 'help', Escape: 'escape',
+  KeyG: 'guard', KeyH: 'jump', KeyF: 'focus', Tab: 'sensor', Space: 'pause', KeyC: 'cinema', KeyM: 'mute', F1: 'help', Slash: 'help', Escape: 'escape',
   KeyZ: 'formation', KeyX: 'stance', KeyQ: 'army',
 };
 /** Keys that pan while held and give an order when released without having panned. */
@@ -139,7 +140,7 @@ export class Input {
       return;
     }
     if (e.ctrlKey) return;
-    if (e.code === 'Tab' || e.code === 'Space' || e.code.startsWith('Arrow')) e.preventDefault();
+    if (e.code === 'Tab' || e.code === 'Space' || e.code === 'F1' || e.code.startsWith('Arrow')) e.preventDefault();
     if (e.repeat) return;
     this.held.set(e.code, { since: e.timeStamp, frames: 0, panned: false });
     const action = KEYS[e.code];

@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { buildHull } from '../ships/geometry';
 import { SHIP_CLASSES, SPECS, type ShipClass } from '../ships/specs';
+import { clipPlane } from '../sim/hyperspace';
 import { SUPPLY_CAP, type GameEvent, type World } from '../sim/world';
 import { Environment } from './environment';
 import { Fx, TEAM_RGB, shipRotation } from './fx';
@@ -8,12 +9,14 @@ import { Post } from './post';
 
 /** Size of hull plates and window rows per class; capital ships get finer detail relative to their size. */
 const DETAIL: Record<ShipClass, readonly [plate: number, windows: number]> = {
-  mothership: [6.5, 1], dreadnought: [4.2, 1], destroyer: [3, 0.7], flak: [2.6, 0.5], collector: [2, 0.25], interceptor: [1.3, 0], bomber: [1.5, 0],
+  mothership: [6.5, 1], titan: [4.8, 1], dreadnought: [4.2, 1], destroyer: [3, 0.7], flak: [2.6, 0.5], collector: [2, 0.25], interceptor: [1.3, 0], bomber: [1.5, 0],
 };
 
 interface Fleet {
   mesh: THREE.InstancedMesh;
   team: THREE.InstancedBufferAttribute;
+  /** World-space half-space in which each hull is drawn; cuts a ship off at its jump window. */
+  clip: THREE.InstancedBufferAttribute;
   capacity: number;
 }
 
@@ -92,6 +95,7 @@ export class SceneRenderer {
   prepare(world: World, alpha: number, battleDt: number, time: number, sensor: number): void {
     const counts = new Map<ShipClass, number>();
     for (const s of world.ships) {
+      if (s.phased) continue;
       const f = this.fleets.get(s.cls)!;
       const i = counts.get(s.cls) ?? 0;
       if (i >= f.capacity) continue;
@@ -104,6 +108,8 @@ export class SceneRenderer {
       f.mesh.setMatrixAt(i, this.m);
       const [r, g, b] = TEAM_RGB[s.team];
       f.team.setXYZW(i, r, g, b, s.hull / s.spec.hull);
+      if (s.jump) f.clip.setXYZW(i, ...clipPlane(s.jump));
+      else f.clip.setXYZW(i, 0, 0, 0, 1e6);
     }
     for (const [cls, f] of this.fleets) {
       const n = counts.get(cls) ?? 0;
@@ -112,6 +118,7 @@ export class SceneRenderer {
       if (n === 0) continue;
       f.mesh.instanceMatrix.needsUpdate = true;
       f.team.needsUpdate = true;
+      f.clip.needsUpdate = true;
     }
     this.env.update(time, world.asteroids, sensor);
     this.fx.update(battleDt, alpha, world, time);
@@ -132,14 +139,19 @@ export class SceneRenderer {
     // Both fleets at the supply limit, plus room for Last Stand waves, which have no limit.
     const capacity = cls === 'mothership' ? 2 : Math.ceil(SUPPLY_CAP / spec.supply) * spec.wing * 2 + 16 * spec.wing;
     const geometry = buildHull[cls]();
-    const team = new THREE.InstancedBufferAttribute(new Float32Array(capacity * 4), 4);
-    team.setUsage(THREE.DynamicDrawUsage);
-    geometry.setAttribute('team', team);
+    const perShip = (name: string): THREE.InstancedBufferAttribute => {
+      const a = new THREE.InstancedBufferAttribute(new Float32Array(capacity * 4), 4);
+      a.setUsage(THREE.DynamicDrawUsage);
+      geometry.setAttribute(name, a);
+      return a;
+    };
+    const team = perShip('team');
+    const clip = perShip('clip');
     const mesh = new THREE.InstancedMesh(geometry, hullMaterial(DETAIL[cls][0], DETAIL[cls][1]), capacity);
     mesh.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
     mesh.frustumCulled = false;
     this.scene.add(mesh);
-    return { mesh, team, capacity };
+    return { mesh, team, clip, capacity };
   }
 
   private holoGrid(): THREE.Mesh<THREE.PlaneGeometry, THREE.ShaderMaterial> {
@@ -200,12 +212,12 @@ function hullMaterial(plate: number, windows: number): THREE.MeshStandardMateria
     sh.uniforms.uPlate = { value: plate };
     sh.uniforms.uWindows = { value: windows };
     sh.vertexShader = sh.vertexShader
-      .replace('#include <common>', '#include <common>\nattribute vec3 glow; attribute vec4 team; varying vec3 vGlow; varying vec4 vTeam; varying vec3 vLocal; varying vec3 vFace;')
-      .replace('#include <begin_vertex>', '#include <begin_vertex>\nvGlow = glow; vTeam = team; vLocal = position; vFace = normal;');
+      .replace('#include <common>', '#include <common>\nattribute vec3 glow; attribute vec4 team; attribute vec4 clip; varying vec3 vGlow; varying vec4 vTeam; varying vec3 vLocal; varying vec3 vFace; varying float vClip;')
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\nvGlow = glow; vTeam = team; vLocal = position; vFace = normal; vClip = dot(clip.xyz, (modelMatrix * instanceMatrix * vec4(position, 1.0)).xyz) + clip.w;');
     sh.fragmentShader = sh.fragmentShader
       .replace('#include <common>', /* glsl */ `#include <common>
         uniform float uPlate; uniform float uWindows;
-        varying vec3 vGlow; varying vec4 vTeam; varying vec3 vLocal; varying vec3 vFace;
+        varying vec3 vGlow; varying vec4 vTeam; varying vec3 vLocal; varying vec3 vFace; varying float vClip;
         float h21(vec2 p) { p = fract(p * vec2(0.1031, 0.1137)); p += dot(p, p.yx + 33.33); return fract((p.x + p.y) * p.x); }`)
       .replace('#include <color_fragment>', /* glsl */ `#include <color_fragment>
         vec3 nAbs = abs(vFace);
@@ -235,7 +247,10 @@ function hullMaterial(plate: number, windows: number): THREE.MeshStandardMateria
           float fade = clamp(1.0 - max(fwidth(w.x), fwidth(w.y)), 0.0, 1.0);
           totalEmissiveRadiance += vec3(1.0, 0.78, 0.5) * lit * smoothstep(0.34, 0.24, max(wf.x, wf.y * 1.5)) * fade * 2.2 * uWindows;
         }
-        totalEmissiveRadiance += vec3(1.0, 0.25, 0.05) * scorch * seam * 1.4 * far;`)
+        totalEmissiveRadiance += vec3(1.0, 0.25, 0.05) * scorch * seam * 1.4 * far;
+        // The hull burns where the jump window cuts it. Discard last: the plating needs screen-space derivatives.
+        totalEmissiveRadiance += (vTeam.rgb + 0.15) * 5.0 * (1.0 - smoothstep(0.0, 7.0, vClip));
+        if (vClip < 0.0) discard;`)
       .replace('#include <opaque_fragment>', /* glsl */ `
         // Roll reflected light off below the glow threshold's reach: sun and explosions must not erase the plating.
         vec3 reflected = outgoingLight - totalEmissiveRadiance;

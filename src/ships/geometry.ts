@@ -6,6 +6,7 @@ import { type Mount, type ShipClass } from './specs';
 /** Engine nozzles: position in ship space plus glow size. Glows are drawn as additive sprites. */
 export const ENGINES: Record<ShipClass, readonly (readonly [number, number, number, number])[]> = {
   mothership: [[0, 6, -154, 40], [30, 8, -146, 27], [-30, 8, -146, 27], [17, -18, -146, 22], [-17, -18, -146, 22]],
+  titan: [[32, 2, -118, 27], [-32, 2, -118, 27], [44, -4, -112, 15], [-44, -4, -112, 15], [0, 0, -84, 17]],
   dreadnought: [[0, 2, -87, 21], [13, -2, -84, 15], [-13, -2, -84, 15]],
   destroyer: [[7.5, 0, -45, 11], [-7.5, 0, -45, 11]],
   flak: [[0, 0, -33, 10], [6, 0, -31, 7], [-6, 0, -31, 7]],
@@ -260,6 +261,48 @@ function collector(): THREE.BufferGeometry {
   return b.nozzles('collector').build();
 }
 
+/** Two hulls joined by a flight deck, with an aura ring over the deck and a lance sponson on each flank. */
+function titan(): THREE.BufferGeometry {
+  const b = new HullBuilder();
+  const rng = new Rng(97);
+  b.pair(() => slab(32, 25, 214, 0.5, 0.76, 0.6), HULL, 32, 0, 8);
+  b.pair(() => slab(21, 9, 164, 0.5, 0.7), PLATE, 32, 15, -12);
+  b.pair(() => slab(23, 9, 176, 0.6, 1.1), DARK, 32, -15, -8);
+  b.pair(() => slab(9, 3, 118, 0.5, 0.7), STRIPE, 32, 20.5, -6);
+  b.pair(() => slab(1.4, 1.8, 150), WARM_LIGHT, 47.2, 1, -18);
+  b.pair(() => slab(1.2, 2.6, 128), TEAM_LIGHT, 16.6, -3, -2);
+  // The flight deck between the hulls.
+  b.add(slab(36, 5, 156), DARK, 0, -5, -14);
+  for (const z of [-78, -30, 22]) b.add(slab(40, 15, 15, 0.9, 0.8), HULL, 0, 3, z);
+  for (let i = 0; i < 9; i++) b.pair(() => slab(1.2, 0.7, 5), WARM_LIGHT, 9, -2.2, -66 + i * 14);
+  b.add(slab(24, 0.8, 2), TEAM_LIGHT, 0, -2.2, 62);
+  // Aura emitter.
+  b.add(new THREE.TorusGeometry(19, 2.6, 8, 32), PLATE, 0, 21, -4, Math.PI / 2);
+  b.add(new THREE.TorusGeometry(19, 1.1, 6, 32), TEAM_LIGHT, 0, 24, -4, Math.PI / 2);
+  b.add(new THREE.SphereGeometry(6, 14, 10), TEAM_LIGHT, 0, 21, -4);
+  for (let i = 0; i < 4; i++) {
+    const a = (i + 0.5) * (Math.PI / 2);
+    b.add(slab(2.2, 2.2, 16), DARK, Math.sin(a) * 12, 20, -4 + Math.cos(a) * 12, 0, a);
+  }
+  // Command tower.
+  b.add(slab(22, 24, 26, 0.6, 0.6), HULL, 0, 20, -62);
+  b.add(slab(26, 4, 13, 0.7), PLATE, 0, 33, -58);
+  b.add(slab(18, 1, 0.9), WARM_LIGHT, 0, 33, -51.2);
+  b.add(new THREE.CylinderGeometry(0.45, 0.45, 22, 5), DARK, 5, 44, -66);
+  // Broadside lances.
+  for (const side of [1, -1]) {
+    b.add(slab(13, 13, 104, 0.6, 0.75), DARK, side * 47, 3, 22);
+    b.add(new THREE.CylinderGeometry(4.6, 4.6, 16, 14), PLATE, side * 48, 4, 30, 0, 0, Math.PI / 2);
+    b.add(new THREE.TorusGeometry(4.6, 1.3, 6, 18), HULL, side * 56, 4, 30, 0, Math.PI / 2);
+    b.add(new THREE.CylinderGeometry(3.2, 3.2, 1, 14), TEAM_LIGHT, side * 56, 4, 30, 0, 0, Math.PI / 2);
+    for (let i = 0; i < 5; i++) b.add(slab(1, 2.4, 9), TEAM_LIGHT, side * 53.4, 4, -20 + i * 11);
+    b.add(slab(34, 20, 16, 1, 0.9), DARK, side * 32, 0, -104);
+    for (const z of [50, -50]) b.turret([side * 34, 16, z], 3.1);
+  }
+  b.greeble(rng, 90, 92, 12, -14, -96, 60, 2);
+  return b.nozzles('titan').build();
+}
+
 export const buildHull: Record<ShipClass, () => THREE.BufferGeometry> = {
-  mothership, dreadnought, destroyer, flak: flakFrigate, interceptor, bomber, collector,
+  mothership, titan, dreadnought, destroyer, flak: flakFrigate, interceptor, bomber, collector,
 };

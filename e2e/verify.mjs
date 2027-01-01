@@ -190,6 +190,41 @@ try {
     await until((s) => s.sensor === 0);
   });
 
+  await step('H then click jumps the Destroyer through two windows', async () => {
+    await page.keyboard.press('Space');
+    await until((s) => s.paused);
+    await page.keyboard.press('KeyQ');
+    await page.keyboard.press('KeyH');
+    await page.waitForSelector('[data-order="jump"][aria-pressed="true"]');
+    const before = (await snap()).credits;
+    // A refused point leaves the order armed, like for a player who clicks too close.
+    for (const [x, y] of [[0.68, 0.34], [0.6, 0.28], [0.35, 0.3], [0.7, 0.62]]) {
+      if (!(await open({ x: W * x, y: H * y }))) continue;
+      await page.mouse.move(W * x, H * y);
+      await page.waitForTimeout(250);
+      await shot('11-jump-target');
+      await page.mouse.click(W * x, H * y);
+      if ((await snap()).jumps.length > 0) break;
+    }
+    const s = await snap();
+    assert.equal(s.jumps.length, 1, 'no jump started');
+    assert.ok(s.credits < before, 'the jump was free');
+    const { ship, to } = s.jumps[0];
+    assert.equal(s.ships.find((k) => k.id === ship).cls, 'destroyer');
+    await page.keyboard.press('Space');
+    for (const phase of ['depart', 'arrive']) {
+      await until((x, p) => x.jumps.some((j) => j.phase === p), phase);
+      await page.waitForTimeout(process.env.CI ? 0 : 600);
+      await shot(`12-jump-${phase}`);
+    }
+    const end = await until((x) => x.jumps.length === 0);
+    const k = end.ships.find((n) => n.id === ship);
+    assert.ok(Math.hypot(k.pos.x - to.x, k.pos.z - to.z) < 60, 'the ship is not at the exit');
+    assert.equal(k.phased, false);
+    assert.equal(k.jumpReady, false);
+    await page.waitForFunction(() => /^Jump in \d+ s$/.test(document.querySelector('[data-order="jump"]').textContent));
+  });
+
   await step('Dreadnought Clash: over 100 ships', async () => {
     await page.click('#b-exit');
     await launch('Dreadnought Clash', 'Admiral Solis');
@@ -261,6 +296,103 @@ try {
     await until((s) => s.cinematic && s.time > 12 && s.projectiles > 0);
     assert.equal((await page.textContent('#own-name')).includes('Solis'), true);
     await shot('10-spectator');
+  });
+
+  // The first order is the Titan: an idle fleet does not survive this mode.
+  await step('Last Stand: waves 1 to 3 survived with an Aegis Titan that jumps in from the queue', async () => {
+    await page.click('#b-exit');
+    await launch('Last Stand', 'Admiral Vane');
+    await page.mouse.move(W / 2, H / 2);
+    for (let i = 0; i < 5; i++) await page.mouse.wheel(0, 240);
+    await page.click('#mix summary');
+    assert.equal(await page.isVisible('#mix-rows'), false);
+    await page.click('#mix summary');
+    assert.equal(await page.isVisible('#mix-rows'), true);
+
+    // A software renderer runs this long battle at a fraction of real time, so it only draws full size for input and shots.
+    const slow = /SwiftShader|llvmpipe|Basic Render/i.test(gpu);
+    const resize = async (size) => {
+      if (!slow) return;
+      await page.setViewportSize(size);
+      await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+    };
+    const fullSize = async (run) => {
+      await resize(viewport);
+      await run();
+      await resize({ width: 480, height: 270 });
+    };
+    const orders = ['titan', 'dreadnought', 'flak', 'destroyer'];
+    const early = new Set();
+    const banners = new Set();
+    const taken = new Set();
+    const once = async (name) => {
+      if (taken.has(name)) return;
+      taken.add(name);
+      await fullSize(() => shot(name));
+    };
+    let built = 0;
+    let routed = false;
+    let titan = 0;
+    let wing = 0;
+    let fps = 0;
+    const limit = Date.now() + (process.env.CI ? 1_200_000 : 420_000);
+    for (;;) {
+      assert.ok(Date.now() < limit, 'three waves took too long');
+      const s = await snap();
+      assert.ok(s.ships.some((k) => k.cls === 'mothership' && k.team === 0), `the Mothership fell in wave ${s.wave}`);
+      banners.add(await page.textContent('#banner'));
+      if (s.wave <= 3) for (const k of s.ships) if (k.team === 1) early.add(k.id);
+      if (s.queue === 0) {
+        const b = page.locator(`[data-build="${orders[built] ?? (built % 2 ? 'flak' : 'destroyer')}"]:not(.poor)`);
+        if ((await b.count()) > 0) {
+          await fullSize(() => b.click());
+          if ((await snap()).queue > 0) built++;
+        }
+      }
+      if (built === 1 && !routed && s.queue === 1) {
+        await fullSize(async () => {
+          await page.click('#b-route');
+          for (const [x, y] of [[0.6, 0.35], [0.4, 0.3], [0.65, 0.6]]) {
+            if (await open({ x: W * x, y: H * y })) await page.mouse.click(W * x, H * y);
+            if ((await page.locator('#queue .routed').count()) > 0) break;
+          }
+          routed = (await page.locator('#queue .routed').count()) > 0;
+          await page.keyboard.press('Escape');
+        });
+        if (routed) await once('13-titan-queued-to-jump');
+      }
+      if (s.wave === 1) await once('14-wave-1');
+      if (s.jumps.some((j) => j.team === 0)) await once('15-titan-arrives');
+      if (s.jumps.some((j) => j.team === 1)) await once('16-boss-portal');
+      const t = s.ships.find((k) => k.cls === 'titan' && k.team === 0 && !k.phased);
+      if (t) {
+        if (routed) await once('15-titan-arrives');
+        titan = t.id;
+        wing = Math.max(wing, s.ships.filter((k) => k.carrier === t.id).length);
+        if (wing > 0 && !fps) {
+          await fullSize(async () => {
+            const at = (await snap()).ships.find((k) => k.id === titan);
+            if (at && (await open(at))) await page.mouse.click(at.x, at.y);
+            await page.keyboard.press('KeyF');
+            await page.mouse.wheel(0, -240);
+            await page.waitForTimeout(1500);
+            await shot('17-titan-battle');
+            fps = await measureFps(4000);
+          });
+        }
+      }
+      if (s.wave >= 3 && s.ships.some((k) => k.team === 1 && k.cls === 'dreadnought')) await once('16-boss-portal');
+      if (titan && wing && (s.wave >= 4 || (s.wave >= 3 && ![...early].some((id) => s.ships.some((k) => k.id === id))))) break;
+      await page.waitForTimeout(150);
+    }
+    await resize(viewport);
+    await shot('18-wave-3-survived');
+    const s = await snap();
+    console.log(`   wave ${s.wave} at ${s.time.toFixed(0)} s of battle, Titan wing ${wing}, ${early.size} attackers destroyed, ${fps.toFixed(1)} FPS`);
+    assert.ok(routed, 'the Titan was not sent through hyperspace');
+    assert.ok(taken.has('15-titan-arrives') && taken.has('16-boss-portal'), 'a jump window was never seen');
+    assert.ok([...banners].some((b) => b.includes('Wave 3 of 9')), [...banners].join(' | '));
+    if (!slow) assert.ok(fps > 57, `${fps.toFixed(1)} FPS`);
   });
 
   assert.deepEqual(problems, []);

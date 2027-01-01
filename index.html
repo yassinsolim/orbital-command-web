@@ -36,15 +36,22 @@
         <button id="b-sensor" title="Sensor sphere (Tab)">Sensors</button>
         <button id="b-cine" title="Cinematic camera (C)">Cinema</button>
         <button id="b-mute" title="Sound (M)">Sound</button>
-        <button id="b-help" title="Controls (H)">Keys</button>
+        <button id="b-help" title="Controls (F1)">Keys</button>
         <button id="b-exit" title="Leave the battle">Exit</button>
       </nav>
+
+      <details id="mix" open>
+        <summary>Fleet balance</summary>
+        <div id="mix-rows"></div>
+        <p id="mix-tip"></p>
+      </details>
 
       <section id="yard" aria-label="Shipyard">
         <div id="ore"><span>Ore</span><b id="credits">0</b><small id="income"></small></div>
         <div id="supply"><span>Fleet</span><b id="supply-n">0</b></div>
         <div id="builds"></div>
         <div id="queue" aria-label="Build queue"></div>
+        <button id="b-route" title="Queued capital ships arrive through a jump window: H, then click" hidden>Jump in from the queue</button>
       </section>
 
       <section id="command" aria-label="Selected ships" hidden>
@@ -55,6 +62,7 @@
           <div class="row" role="group" aria-label="Orders">
             <button data-order="attackMove" title="Attack-move: tap A, then click">Attack-move</button>
             <button data-order="guard" title="Guard: G, then click a friendly ship">Guard</button>
+            <button data-order="jump" title="Hyperspace jump: H, then click">Jump</button>
             <button data-order="stop" title="Stop (S tapped)">Stop</button>
           </div>
         </div>
@@ -73,7 +81,7 @@
           <button id="play">Take command</button>
           <button id="watch">Watch fleets fight</button>
         </div>
-        <p id="hint">Best with a mouse and keyboard. Press H in battle for the controls.</p>
+        <p id="hint">Best with a mouse and keyboard. Press F1 in battle for the controls.</p>
       </div>
     </main>
 
@@ -88,12 +96,13 @@
         <div><dt>F</dt><dd>Follow the selection.</dd></div>
         <div><dt>Tab</dt><dd>Sensor sphere.</dd></div>
         <div><dt>G</dt><dd>Guard, then click a friendly ship.</dd></div>
+        <div><dt>H</dt><dd>Hyperspace jump, then click the exit. Works for Titans, Dreadnoughts and Destroyers, or for those in the build queue when none is selected. Costs ore.</dd></div>
         <div><dt>Z, X</dt><dd>Next formation, next stance.</dd></div>
         <div><dt>Q</dt><dd>Select every combat ship.</dd></div>
         <div><dt>1 to 4</dt><dd>Recall a group; press twice to follow it. Shift or Ctrl sets it.</dd></div>
         <div><dt>C</dt><dd>Cinematic camera.</dd></div>
         <div><dt>Space</dt><dd>Pause. Orders still work.</dd></div>
-        <div><dt>M, H, Esc</dt><dd>Sound, this list, cancel.</dd></div>
+        <div><dt>M, F1, Esc</dt><dd>Sound, this list, cancel.</dd></div>
       </dl>
       <h3>What beats what</h3>
       <p>Flak shreds fighters and bombers. Bombers and ion beams break capital ships. Missiles and ion beams beat frigates. Interceptors catch bombers and collectors.</p>
