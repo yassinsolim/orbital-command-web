@@ -362,10 +362,11 @@ try {
         if (routed) await once('13-titan-queued-to-jump');
       }
       if (s.wave === 1) await once('14-wave-1');
-      if (s.jumps.some((j) => j.team === 0 && j.phase === 'arrive')) await once('15-titan-arrives');
-      if (s.jumps.some((j) => j.team === 1 && j.phase === 'arrive')) await once('16-boss-portal');
+      if (s.jumps.some((j) => j.team === 0)) await once('15-titan-arrives');
+      if (s.jumps.some((j) => j.team === 1)) await once('16-boss-portal');
       const t = s.ships.find((k) => k.cls === 'titan' && k.team === 0 && !k.phased);
       if (t) {
+        if (routed) await once('15-titan-arrives');
         titan = t.id;
         wing = Math.max(wing, s.ships.filter((k) => k.carrier === t.id).length);
         if (wing > 0 && !fps) {
@@ -380,6 +381,7 @@ try {
           });
         }
       }
+      if (s.wave >= 3 && s.ships.some((k) => k.team === 1 && k.cls === 'dreadnought')) await once('16-boss-portal');
       if (titan && wing && (s.wave >= 4 || (s.wave >= 3 && ![...early].some((id) => s.ships.some((k) => k.id === id))))) break;
       await page.waitForTimeout(150);
     }
